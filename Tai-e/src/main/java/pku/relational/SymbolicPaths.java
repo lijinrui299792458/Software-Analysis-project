@@ -38,19 +38,21 @@ final class SymbolicPaths {
         return ir.getStmt(stmt.getIndex() + 1);
     }
 
-    void analyze(Domain domain, int rounds) {
+    void analyze(Domain domain, int rounds, boolean forgetGuards) {
+        if (forgetGuards) report.add("Ablation: back-edge guards omitted during induction");
         var start = new State(new HashMap<>(), z.mkTrue());
         for (Var param : ir.getParams()) start = fresh(start, param, param.getType().getName());
         enqueue(ir.getStmt(0), start);
         // Tarjan emits the condensation graph in reverse topological order.
         var components = new ArrayList<>(new SCC<>(cfg).getComponents());
         Collections.reverse(components);
-        for (var component : components) {
+        for (int i = 0; i < components.size(); i++) {
+            var component = components.get(i);
             Stmt first = component.get(0);
             if (component.size() == 1 && !cfg.hasEdge(first, first)) {
-                for (var state : take(first)) step(first, state);
+                for (var state : take(first)) step(first, state, null);
             } else {
-                loop(new HashSet<>(component), domain, rounds);
+                loop(new HashSet<>(component), domain, rounds, forgetGuards, components.subList(i + 1, components.size()));
             }
         }
         if (!incoming.isEmpty()) throw new IllegalStateException("Unprocessed control-flow edges");
@@ -75,7 +77,8 @@ final class SymbolicPaths {
         states.add(state);
     }
 
-    private void loop(Set<Stmt> body, Domain domain, int rounds) {
+    private void loop(Set<Stmt> body, Domain domain, int rounds, boolean forgetGuards,
+                      List<List<Stmt>> suffix) {
         var heads = body.stream().filter(s -> s == ir.getStmt(0)
                 || cfg.getPredsOf(s).stream().anyMatch(p -> !body.contains(p))).toList();
         if (heads.size() != 1) throw new IllegalArgumentException("Expected a single loop entry");
@@ -102,19 +105,52 @@ final class SymbolicPaths {
         BoolExpr initial = joinEntries(entries, header, Set.of());
         BoolExpr frame = joinEntries(entries, header, written);
         // Keep loop exits separate from paths that bypassed the loop.
+        var goals = domain.usesAssertions() && (domain == Domain.ASSERT || rounds > 0)
+                ? new AssertionGoals(z, header, vars) : null;
         var outer = incoming;
         incoming = new LinkedHashMap<>();
         enqueue(head, new State(new HashMap<>(header.values()), z.mkTrue()));
         for (Stmt s : order) {
-            for (State state : take(s)) step(s, state);
+            for (State state : take(s)) step(s, state, goals);
         }
         var back = take(head);
+        // Overapproximation for the controlled experiment. Exit paths and
+        // assertion checks retain their original guards in both modes.
+        if (forgetGuards) back = back.stream().map(p -> new State(p.values(), z.mkTrue())).toList();
         var exits = incoming;
+        if (goals != null) preview(exits, suffix, goals);
         incoming = outer;
         report.add("Loop L" + head.getLineNumber() + " [" + head.getIndex() + "]");
-        var invariant = new Invariants(smt, vars, header, initial, frame, back, report).infer(domain, rounds);
+        var invariant = new Invariants(smt, vars, header, initial, frame, back, report).infer(domain, rounds, goals);
         for (var exit : exits.entrySet()) {
             for (var state : exit.getValue()) branch(exit.getKey(), state, invariant);
+        }
+    }
+
+    // Preview only this loop's exits, before assuming any inferred facts.
+    // Copy environments because step mutates them in place. Do not propagate
+    // speculative failures into the actual report or cross another loop.
+    private void preview(Map<Stmt, List<State>> exits, List<List<Stmt>> suffix, AssertionGoals goals) {
+        incoming = new LinkedHashMap<>();
+        try {
+            exits.forEach((target, states) -> states.forEach(state ->
+                    enqueue(target, new State(new HashMap<>(state.values()), state.guard()))));
+            for (var component : suffix) {
+                if (incoming.isEmpty()) break;
+                var s = component.get(0);
+                if (component.size() > 1 || cfg.hasEdge(s, s)) {
+                    if (component.stream().anyMatch(incoming::containsKey)) {
+                        goals.incomplete();
+                        break;
+                    }
+                } else {
+                    for (var state : take(s)) step(s, state, goals);
+                }
+            }
+            if (!incoming.isEmpty()) goals.incomplete();
+        } catch (IllegalArgumentException unsupported) {
+            // The real pass may prune this path. Otherwise it reports the error.
+            goals.incomplete();
         }
     }
 
@@ -177,11 +213,12 @@ final class SymbolicPaths {
                 && next(init) instanceof Throw failure && failure.getExceptionRef() == n.getLValue();
     }
 
-    private void step(Stmt s, State state) {
+    private void step(Stmt s, State state, AssertionGoals goals) {
         var env = state.values();
         if (s instanceof Return) return;
         if (isFailure(s)) {
-            if (!smt.impossible(state.guard())) possibleFailures.add(s);
+            if (goals != null) goals.failure(state.guard());
+            else if (!smt.impossible(state.guard())) possibleFailures.add(s);
             return;
         }
         if (s instanceof Goto jump) {
@@ -200,6 +237,10 @@ final class SymbolicPaths {
                 case GT -> z.mkGt(a, b);
                 case GE -> z.mkGe(a, b);
             };
+            if (goals != null) {
+                if (isFailure(jump.getTarget())) goals.comparison(test, true);
+                if (isFailure(next(s))) goals.comparison(test, false);
+            }
             branch(jump.getTarget(), state, test);
             branch(next(s), state, z.mkNot(test));
             return;

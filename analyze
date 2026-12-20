@@ -21,8 +21,10 @@ def main():
     parser.add_argument("-v", "--verbose", action="store_true", help="show Tai-e logs on stderr")
     group = parser.add_argument_group("symbolic and relational analysis")
     group.add_argument("--method", help="static entry method (default: simple class name)")
-    parser.add_argument("--domain", choices=["interval", "octagon", "unit", "synth"],
-                        help="relational mode: fixed interval/octagon or unit/full (synth) search")
+    parser.add_argument("--domain", choices=["interval", "octagon", "unit", "synth", "assert", "guided"],
+                        help="relational: guided (default), assert only, fixed interval/octagon, or unit/synth enumeration")
+    parser.add_argument("--forget-guards", action="store_true",
+                        help="relational ablation: overapproximate back edges by dropping their guards")
     parser.add_argument("--rounds", type=int, help="relational refinement rounds (default 3, 0 for intervals)")
     group = parser.add_argument_group("symbolic execution")
     group.add_argument("--line", type=int, help="target a source line in the entry method")
@@ -45,10 +47,14 @@ def main():
         parser.error("--method requires symbolic or relational mode")
     if args.mode != "symbolic" and (args.line is not None or args.on_reach):
         parser.error("--line and --on-reach require symbolic mode")
+    if args.forget_guards and args.mode != "relational":
+        parser.error("--forget-guards requires relational mode")
     if args.domain and args.mode != "relational":
         parser.error("--domain requires relational mode")
     if args.domain in ("interval", "octagon") and args.rounds:
         parser.error("fixed domains do not use synthesis rounds")
+    if args.domain == "assert" and args.rounds is not None:
+        parser.error("--domain assert does not use synthesis rounds")
     if args.rounds is not None and (args.mode != "relational" or not 0 <= args.rounds <= 20):
         parser.error("--rounds requires relational mode and a value from 0 to 20")
     if args.method is not None and not args.method.replace("$", "_").isidentifier():
@@ -82,8 +88,9 @@ def main():
             method = args.method or entry.split(".")[-1]
             if args.mode == "relational":
                 rounds = 3 if args.rounds is None else args.rounds
-                domain = args.domain or "synth"
-                analysis = f"pku-rel=method:'{method}';rounds:{rounds};domain:'{domain}'"
+                domain = args.domain or "guided"
+                analysis = (f"pku-rel=method:'{method}';rounds:{rounds};domain:'{domain}';"
+                            f"forget-guards:{str(args.forget_guards).lower()}")
             else:
                 analysis = (f"pku-se=method:'{method}';line:{args.line or 0};"
                             f"require-return:{str(not args.on_reach).lower()}")

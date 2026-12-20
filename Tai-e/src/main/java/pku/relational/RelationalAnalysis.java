@@ -45,7 +45,8 @@ public final class RelationalAnalysis extends ProgramAnalysis<Void> {
         // Load the dependency of libz3java from the same directory as JavaSMT.
         System.loadLibrary("z3");
         try (var context = new Context()) {
-            new SymbolicPaths(ir, new Smt(context), report).analyze(domain, getOptions().getInt("rounds"));
+            new SymbolicPaths(ir, new Smt(context), report).analyze(
+                    domain, getOptions().getInt("rounds"), getOptions().getBoolean("forget-guards"));
             Files.write(world.getOptions().getOutputFile().toPath(), report);
         } catch (IOException e) {
             throw new UncheckedIOException(e);

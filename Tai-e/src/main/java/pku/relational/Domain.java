@@ -1,6 +1,10 @@
 package pku.relational;
 
-/** Fixed template bounds or counterexample-guided affine induction. */
+/** Fixed bounds, enumeration, or induction guided by assertion comparisons. */
 enum Domain {
-    INTERVAL, OCTAGON, UNIT, SYNTH
+    INTERVAL, OCTAGON, UNIT, SYNTH, ASSERT, GUIDED;
+
+    boolean usesAssertions() {
+        return this == ASSERT || this == GUIDED;
+    }
 }

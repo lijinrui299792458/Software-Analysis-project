@@ -1,8 +1,49 @@
 # 用符号执行和程序合成推导循环不变量
 
-在 `sa-proj` 目录运行 `make build`。分析器沿用 Tai-e 的 Java 前端和项目已有的 Z3 依赖。新增模块直接调用 Z3 Java API，以便使用整数优化和模型求值。无需另装 Python 求解器。
+在 `sa-proj` 目录运行 `make build`。分析器沿用 Tai-e 的 Java 前端和项目已有的 Z3 依赖。分析器直接调用 Z3 Java API 做整数优化、模型求值和候选验证。无需另装 Python 求解器。
 
-## 实验一　把非负性和单调性分开
+## 核心实验　断言已经给了关系，为什么还需要合成
+
+第一步用 [Growth](../examples/relational/Growth.java) 检查断言能否直接用于归纳。第二步用 [Refine](../examples/relational/Refine.java) 分别去掉辅助合成和回边守卫。第三步用 [BatchIndex](../examples/relational/BatchIndex.java) 检查目标与辅助不变量是否能相互补充。
+
+```bash
+for example in Growth Refine BatchIndex; do
+    file="examples/relational/$example.java"
+    ./analyze relational "$file" --domain assert
+    ./analyze relational "$file" --domain synth
+    ./analyze relational "$file" --domain guided --forget-guards
+    ./analyze relational "$file" --domain guided
+done
+```
+
+- Growth 的两个比较都能保持。默认模式显示 `exits=covered`，不会进入全量枚举。
+- Refine 的 `z == 5*x` 在首次入口成立，独自做归纳时允许 `x=2, y=0, z=10` 这样的前态。查看 `helper` 行，观察新关系如何排除它。去掉守卫后，任意状态都允许清零，辅助关系无法使清零转移消失。
+- BatchIndex 的每条记录新增 2 或 3 字节，索引条目固定占 8 字节。处理至少 4 条记录后，若总字节数低于记录数加 4，就会清零索引。目标是 `indexBytes == 8*records`。
+
+### BatchIndex 的证明
+
+记更新后的记录数为 `r'`，更新后的字节数为 `b'`。从 0 开始，每次 `r` 加 1、`b` 至少加 2，因此 `b >= 2*r` 在循环头成立，更新后仍有 `b' >= 2*r'`。清零路径要求同时满足
+
+```text
+r' >= 4
+b' < r' + 4
+```
+
+第一项推出 `2*r' >= r' + 4`，与字节数下界合用就能排除第二项。因此每步索引恰好增长 8 字节。这里有三处独立的信息来源。
+
+| 信息来源 | 贡献 | 移除后的结果 |
+| --- | --- | --- |
+| 断言中的目标比较 | 直接提出系数 8 | 独立枚举只能用绝对值不超过 5 的系数，虽能排除清零，仍得到 UNKNOWN |
+| 合成 | 找到既未写在断言中、也未直接出现在守卫中的增长下界 | 只有目标等式时，抽象前态 `records=3, bytes=0, indexBytes=24` 可以清零，得到 UNKNOWN |
+| 回边路径条件 | 将更新后的增长下界与两个守卫合用 | 即使得到增长下界，无条件允许清零也会得到 UNKNOWN |
+
+只排除单个反例有时还不够。例如 `records <= bytes` 能排除上面的前态，但仍允许 `records=3, bytes=3`。因此验证每条辅助关系后都要重试目标，必要时回到完整模板枚举。三者一起使用时，本例得到 PROVED。
+
+### 如何解释差异
+
+`assert` 和 `guided` 都先算区间。前者只额外验证断言提供的候选，后者可继续寻找辅助不变量。两者的差异衡量这份实现中辅助搜索的贡献。`synth` 和 `guided` 的时间差还包含预览、提前结束、定向搜索等变化，不能把全部收益归给某一个优化。`--forget-guards` 保留原有更新、入口和出口检查，删除提取后的回边守卫，包括循环条件、分支和 `assume` 约束。它比较保留与遗忘路径信息的精度，两组都执行符号路径提取。
+
+## 独立枚举实验一　把非负性和单调性分开
 
 [Window](../examples/relational/Window.java) 记录已发送和已确认的消息数，令 `d = sent - ack`。空窗口可以发送，满窗口可以确认，因此 `d` 既会增加也会减少。验证目标是每次回到循环头时 `d` 和 `3 - d` 都非负。
 
@@ -10,7 +51,7 @@
 ./analyze relational examples/relational/Window.java --domain interval
 ./analyze relational examples/relational/Window.java --domain octagon
 ./analyze relational examples/relational/Window.java --domain unit --rounds 1
-./analyze relational examples/relational/Window.java --rounds 1
+./analyze relational examples/relational/Window.java --domain synth --rounds 1
 ```
 
 | 模式 | 关键事实 | 断言 |
@@ -23,27 +64,27 @@
 
 合成器尝试上界 3 时会在前态假设 `d <= 3`。对发送路径，`d < 3` 保证 `d + 1 <= 3`。确认路径使差值减小，不操作的路径直接沿用前态上界。下界 0 也可以独立归纳。如果将确认守卫误写为 `ack <= sent`，前态 `d = 0` 就能走到 `d' = -1`，下界验证会失败。
 
-## 实验二　从初值以外找常数
+## 独立枚举实验二　从初值以外找常数
 
 ```bash
-./analyze relational examples/relational/Retries.java --rounds 0
-./analyze relational examples/relational/Retries.java --rounds 1
+./analyze relational examples/relational/Retries.java --domain synth --rounds 0
+./analyze relational examples/relational/Retries.java --domain synth --rounds 1
 ```
 
 [Retries](../examples/relational/Retries.java) 从 0 开始，每步可能清零、递增或保持。区间只得到 `retries >= 0`。尝试上界 0、1、2 时，各有一个从上界递增到上界加 1 的反例。上界 3 可以保持，第一轮出现 `new=[retries <= 3]`，断言从 UNKNOWN 变为 PROVED。反例计数可能少于被排除的候选数，因为初始样本和其他查询的反例都可复用。
 
-把限制从 3 改为 33 时，本例会得到 UNKNOWN。枚举只覆盖 `[-32, 32]` 和对应的精确入口端点。反过来，若 `x = 0, y = 101` 并始终同步执行 `x++, y += 2`，入口就能直接提供 `y - 2*x == 101`。两个边界情况都在[回归测试](../tests/relational.py)中检查。
+把守卫和断言的限制从 3 改为 33 时，`synth` 会得到 UNKNOWN，`guided` 则会直接验证上界 33。枚举只覆盖 `[-32, 32]` 和对应的精确入口端点。反过来，若 `x = 0, y = 101` 并始终同步执行 `x++, y += 2`，入口就能直接提供 `y - 2*x == 101`。两个边界情况都在[回归测试](../tests/relational.py)中检查。
 
-## 实验三　扩大模板范围和增加轮数
+## 独立枚举实验三　扩大模板范围和增加轮数
 
 ```bash
-./analyze relational examples/relational/Growth.java --rounds 0
-./analyze relational examples/relational/Growth.java
-./analyze relational examples/relational/Count.java
-./analyze relational examples/relational/Inputs.java
-./analyze relational examples/relational/Refine.java --rounds 1
-./analyze relational examples/relational/Refine.java --rounds 2
-./analyze relational examples/relational/Negative.java
+./analyze relational examples/relational/Growth.java --domain synth --rounds 0
+./analyze relational examples/relational/Growth.java --domain synth
+./analyze relational examples/relational/Count.java --domain synth
+./analyze relational examples/relational/Inputs.java --domain synth
+./analyze relational examples/relational/Refine.java --domain synth --rounds 1
+./analyze relational examples/relational/Refine.java --domain synth --rounds 2
+./analyze relational examples/relational/Negative.java --domain synth
 ```
 
 | 示例 | 观察点 | 预期结果 |
@@ -58,7 +99,9 @@
 
 `Assert L16 [24]` 对应第 16 行、第 24 号 IR 语句的断言失败块。PROVED 表示所有通往失败块的路径都不可满足，断言位置不可达时也会成立。UNKNOWN 可能来自真实错误、抽象精度不足或求解器未能判定。分析器不会将抽象状态里的可行模型当作真实反例。断言按顺序执行，较早的断言失败后不再继续。断言结论写在报告中，进程退出码只表示分析是否顺利完成。
 
-## 算法
+## 独立枚举的算法
+
+默认模式先执行[断言提取与辅助关系搜索](../README.md#算法流程)。以下第 3 至 5 步描述 `synth` 的完整枚举过程，`guided` 在目标仍未解决时也会调用它。
 
 1. [SymbolicPaths](../Tai-e/src/main/java/pku/relational/SymbolicPaths.java) 从 Tai-e IR 构建控制流图，按强连通分量的拓扑顺序分析。把循环头作为切分点，先合并从外部到达的状态，再用新的循环头符号执行一次循环体。每条回边保存路径条件和更新表达式，出口单独保留。多轮精化复用同一组公式。
 2. [Invariants](../Tai-e/src/main/java/pku/relational/Invariants.java) 求每个循环变量在所有入口上的上下界。若某条可行回边会越过某个端点，就把这个端点放宽到无穷，迭代至稳定。再用入口与一步后继的并集做一次收窄。例如 `while (x < 10) x++` 可以恢复上界 10。
@@ -73,7 +116,7 @@
 - 按数学整数解释 IR，忽略 Java 溢出与异常。javac 和 Tai-e 可能先折叠常量、消除变量或断言。请使用普通的 `assert condition;`，报告只覆盖 IR 中保留的断言失败块。
 - 对普通静态调用不进入被调方法，每次返回新的任意整数或布尔值。约定调用正常返回且不修改调用者局部状态。`import static benchmark.internal.Benchmark.assume;` 引入专用标记，`assume(condition)` 只保留条件成立的路径。该约定仅用于关系分析。
 - 不处理嵌套循环、数组、对象、一般字段访问、异常处理、除法、取模及变量之间的乘法。遇到不支持的可达 IR 会报错。该模式不证明终止性。
-- 每个位置最多保存 1024 条路径，超出则中止。循环变量超过 8 个时只保留区间分析。单次 SMT 查询超时设为 2 秒，未知结果不能用于证明。大程序仍可能因路径数量或模板数量而变慢。
+- 每个位置最多保存 1024 条路径，超出则中止。循环变量超过 8 个时跳过模板枚举，仍可直接验证断言候选。单次 SMT 查询超时设为 2 秒，未知结果不能用于证明。大程序仍可能因路径数量或模板数量而变慢。
 
 更多例子见[能力边界](../README.md#能力边界)，包括超出系数范围的关系、奇偶性和依赖分支的增长率。
 

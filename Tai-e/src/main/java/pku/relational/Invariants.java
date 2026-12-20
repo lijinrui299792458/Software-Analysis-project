@@ -20,6 +20,7 @@ final class Invariants {
     private final List<State> back;
     private final List<String> report;
     private final List<Fact> facts = new ArrayList<>();
+    private final List<BoolExpr> provedGoals = new ArrayList<>();
     private final Map<Var, BigInteger> entryConstants = new HashMap<>();
     private final Map<Template, Bounds> entryBounds = new HashMap<>();
 
@@ -54,16 +55,18 @@ final class Invariants {
     }
 
     private BoolExpr invariant() {
-        return z.mkAnd(frame, smt.and(facts.stream().map(f -> f.condition(z, head)).toList()));
+        var base = z.mkAnd(frame, smt.and(facts.stream().map(f -> f.condition(z, head)).toList()));
+        return provedGoals.isEmpty() ? base : z.mkAnd(base, smt.and(provedGoals));
     }
 
-    BoolExpr infer(Domain domain, int rounds) {
-        var result = refine(domain, rounds);
+    BoolExpr infer(Domain domain, int rounds, AssertionGoals goals) {
+        var result = refine(domain, rounds, goals);
         // Recheck initiation and consecution of the final conjunction,
         // independently of how candidates were selected and simplified.
         boolean inductive = smt.impossible(initial, z.mkNot(result));
         for (var p : back) {
             var post = smt.and(facts.stream().map(f -> f.condition(z, p)).toList());
+            if (!provedGoals.isEmpty()) post = z.mkAnd(post, goals.post(smt.and(provedGoals), p));
             inductive &= smt.impossible(result, p.guard(), z.mkNot(post));
         }
         if (!inductive) {
@@ -73,10 +76,54 @@ final class Invariants {
         return result;
     }
 
-    private BoolExpr refine(Domain domain, int rounds) {
+    // Drop non-initial candidates, then eliminate non-inductive conjuncts to a
+    // fixed point. Removing one assumption can invalidate an earlier proof.
+    private Map<Var, BigInteger> tryGoals(AssertionGoals goals) {
+        var base = invariant();
+        var pending = new ArrayList<BoolExpr>();
+        for (var g : goals.candidates()) {
+            if (!smt.impossible(base, z.mkNot(g)) && smt.impossible(initial, z.mkNot(g))) pending.add(g);
+        }
+        Map<Var, BigInteger> witness = null;
+        boolean changed;
+        do {
+            changed = false;
+            var prior = z.mkAnd(base, smt.and(pending));
+            for (var it = pending.iterator(); it.hasNext();) {
+                var g = it.next();
+                for (var p : back) {
+                    var status = smt.check(prior, p.guard(), z.mkNot(goals.post(g, p)));
+                    if (status == Status.UNSATISFIABLE) continue;
+                    if (status == Status.SATISFIABLE && witness == null) witness = point(smt.model(), head);
+                    it.remove();
+                    changed = true;
+                    break;
+                }
+            }
+        } while (changed && !pending.isEmpty());
+        for (var g : pending) {
+            if (!smt.impossible(invariant(), z.mkNot(g))) provedGoals.add(g);
+        }
+        return witness;
+    }
+
+    private boolean covered(AssertionGoals goals) {
+        boolean covered = goals.covered(smt, invariant());
+        report.add("  assert: inductive=" + provedGoals.stream().map(goals::display).toList()
+                + ", exits=" + (covered ? "covered" : "unresolved"));
+        return covered;
+    }
+
+    private BoolExpr refine(Domain domain, int rounds, AssertionGoals goals) {
         boolean octagon = domain == Domain.OCTAGON;
         fixedBounds(octagon);
         report.add((octagon ? "  octagon: " : "  intervals: ") + facts);
+        Map<Var, BigInteger> witness = null;
+        if (goals != null) {
+            report.add("  assert candidates: " + goals.candidates().stream().map(goals::display).toList());
+            witness = tryGoals(goals);
+            if (covered(goals) || domain == Domain.ASSERT) return invariant();
+        }
         if (octagon || domain == Domain.INTERVAL || rounds == 0 || vars.isEmpty()) return invariant();
         if (vars.size() > 8) {
             report.add("  synthesis skipped: more than 8 loop variables");
@@ -85,6 +132,14 @@ final class Invariants {
         var grammar = new ArrayList<>(unary);
         grammar.addAll(domain == Domain.UNIT ? Template.octagonalPairs(vars) : Template.grammar(vars));
         for (int round = 1; round <= rounds; round++) {
+            if (witness != null) {
+                var blocking = new Search(invariant(), back);
+                if (blocking.block(grammar, witness)) {
+                    report.add("  helper: " + facts.get(facts.size() - 1) + " excludes " + witness);
+                    tryGoals(goals);
+                    if (covered(goals)) break;
+                }
+            }
             var before = invariant();
             var paths = back.stream().filter(p -> !smt.impossible(before, p.guard())).toList();
             var search = new Search(before, paths);
@@ -98,6 +153,10 @@ final class Invariants {
             report.add("  round " + round + ": paths=" + paths.size() + "/" + back.size()
                     + ", counterexamples=" + search.counterexamples + ", new=" + facts.subList(start, facts.size()));
             if (facts.size() == start) break;
+            if (goals != null) {
+                witness = tryGoals(goals);
+                if (covered(goals)) break;
+            }
         }
         return invariant();
     }
@@ -150,6 +209,13 @@ final class Invariants {
                 smt.minimum(initial, z.mkUnaryMinus(x)).map(BigInteger::negate));
     }
 
+    private Map<Var, BigInteger> point(Model model, State state) {
+        var values = new LinkedHashMap<Var, BigInteger>();
+        for (var v : vars) {
+            values.put(v, ((IntNum) model.eval(state.get(v), true)).getBigInteger());
+        }
+        return values;
+    }
     /**
      * Each round has a fixed hypothesis (prior). The stronger conjunction
      * known is used only for redundancy checks. A model refutes P precisely
@@ -168,19 +234,32 @@ final class Invariants {
             this.paths = paths;
         }
 
-        private Map<Var, BigInteger> point(Model model, State state) {
-            var values = new HashMap<Var, BigInteger>();
-            for (var v : vars) {
-                values.put(v, ((IntNum) model.eval(state.get(v), true)).getBigInteger());
-            }
-            return values;
-        }
-
         // Samples are local to a round. A stronger prior may exclude their
         // starting states, so they must not veto candidates in later rounds.
         private void sample(State path) {
             var model = smt.model();
             samples.add(new Transition(point(model, head), point(model, path)));
+        }
+
+        // Try only facts that separate a failed inductive step from all entries.
+        // A witness is a search hint, never an assumption in verify().
+        boolean block(List<Template> grammar, Map<Var, BigInteger> witness) {
+            int start = facts.size();
+            for (var t : grammar) {
+                var b = entryBounds.computeIfAbsent(t, Invariants.this::boundsAtEntry);
+                var value = t.evaluate(witness);
+                if (b.lower.isPresent() && b.lower.equals(b.upper) && !value.equals(b.lower.get())) {
+                    tryEquality(t, b.lower.get());
+                }
+                if (facts.size() > start) return true;
+                if (b.lower.isPresent() && value.compareTo(b.lower.get()) < 0) {
+                    searchBounds(t, 1, b.lower.get(), value);
+                } else if (b.upper.isPresent() && value.compareTo(b.upper.get()) > 0) {
+                    searchBounds(t, -1, b.upper.get(), value);
+                }
+                if (facts.size() > start) return true;
+            }
+            return false;
         }
 
         void run(List<Template> grammar) {
@@ -196,8 +275,8 @@ final class Invariants {
             }
             for (var t : grammar) {
                 var bounds = entryBounds.get(t);
-                bounds.lower.ifPresent(n -> searchBounds(t, 1, n));
-                bounds.upper.ifPresent(n -> searchBounds(t, -1, n));
+                bounds.lower.ifPresent(n -> searchBounds(t, 1, n, null));
+                bounds.upper.ifPresent(n -> searchBounds(t, -1, n, null));
             }
         }
 
@@ -208,7 +287,7 @@ final class Invariants {
             verify(new Fact(t, 0, value));
         }
 
-        private void searchBounds(Template t, int direction, BigInteger endpoint) {
+        private void searchBounds(Template t, int direction, BigInteger endpoint, BigInteger exclude) {
             // All candidates include every entry. Keep the exact endpoint even
             // outside the enumeration window. Try the strongest remaining first.
             var candidates = new TreeSet<BigInteger>();
@@ -217,7 +296,9 @@ final class Invariants {
                 var bound = BigInteger.valueOf(c);
                 boolean includesEntry = direction > 0 ? bound.compareTo(endpoint) <= 0
                         : bound.compareTo(endpoint) >= 0;
-                if (includesEntry) candidates.add(bound);
+                if (includesEntry && (exclude == null || direction * bound.compareTo(exclude) > 0)) {
+                    candidates.add(bound);
+                }
             }
             int seen = 0;
             while (!candidates.isEmpty()) {

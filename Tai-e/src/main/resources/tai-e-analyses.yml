@@ -187,4 +187,5 @@
   options:
     method: ""
     rounds: 3
-    domain: synth
+    domain: guided
+    forget-guards: false

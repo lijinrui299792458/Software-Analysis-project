@@ -24,25 +24,39 @@ with tempfile.TemporaryDirectory(prefix="relational test ") as work:
     baseline = analyze("Growth", "--rounds", "0")
     assert "round 1" not in baseline and results(baseline) == ["UNKNOWN"], baseline
     for example in ("Growth", "Inputs"):
-        report = analyze(example)
+        report = analyze(example, "--domain", "synth")
         assert "2*x <= y" in report and "3*x >= y" in report, report
         assert results(report) == ["PROVED"], report
 
-    report = analyze("Count")
+    report = analyze("Count", "--domain", "synth")
     assert "total == success + failed" in report and results(report) == ["PROVED"], report
-    once = analyze("Refine", "--rounds", "1")
+    once = analyze("Refine", "--domain", "synth", "--rounds", "1")
     assert "paths=4/4" in once and results(once) == ["UNKNOWN"], once
-    report = analyze("Refine", "--rounds", "2")
+    report = analyze("Refine", "--domain", "synth", "--rounds", "2")
     assert "round 2: paths=2/4" in report and "5*x == z" in report, report
     assert results(report) == ["PROVED"], report
     report = analyze("Negative")
     assert results(report) == ["PROVED", "UNKNOWN"], report
 
-    report = analyze("Retries", "--rounds", "1")
+    report = analyze("Retries", "--domain", "synth", "--rounds", "1")
     assert "retries <= 3" in report and results(report) == ["PROVED"], report
-    report = analyze("Window")
+    report = analyze("Window", "--domain", "synth")
     assert "sent >= ack" in report and "sent <= ack + 3" in report, report
     assert results(report) == ["PROVED"], report
+
+    direct = analyze("Growth", "--domain", "assert")
+    assert "(2 * x) <= y" in direct and "y <= (3 * x)" in direct, direct
+    assert results(direct) == ["PROVED"] and "round 1" not in direct, direct
+    fast = analyze("Growth")
+    assert "exits=covered" in fast and "round 1" not in fast and results(fast) == ["PROVED"], fast
+    assert results(analyze("Refine", "--domain", "assert")) == ["UNKNOWN"]
+    guided = analyze("Refine")
+    assert "exits=unresolved" in guided and "helper:" in guided and results(guided) == ["PROVED"], guided
+    assert results(analyze("Refine", "--forget-guards")) == ["UNKNOWN"]
+    for domain in ("assert", "synth", "guided"):
+        report = analyze("BatchIndex", "--domain", domain)
+        assert results(report) == (["PROVED"] if domain == "guided" else ["UNKNOWN"]), report
+    assert results(analyze("BatchIndex", "--forget-guards")) == ["UNKNOWN"]
 
     source = Path(work) / "Cases.java"
     source.write_text("""
@@ -101,6 +115,29 @@ class Cases {
         }
         assert x <= 33;
     }
+    static void exitOnly(int n) {
+        if (n < 0) return;
+        int x = 0;
+        while (x < n) x++;
+        assert x == n;
+    }
+    static void suffix() {
+        int x = 0, y = 0;
+        while (read() != 0) { x++; y += 8; }
+        y += 7;
+        assert y == 8*x + 7;
+        assert read() == x;
+    }
+    static void zeroTrip() {
+        int x = 0;
+        while (read() != 0) x++;
+        assert x > 0;
+    }
+    static void mutual() {
+        int x = 0, y = 0;
+        while (read() != 0) { int t = x; x = y; y = t - 1; }
+        assert x >= 0 && y >= 0;
+    }
     static void nested(int n) {
         int x = 0, y = 0;
         while (x < n) { x++; while (y < x) y++; }
@@ -121,9 +158,15 @@ class Cases {
     for method in ("reset", "offsets"):
         report = analyze(source, "--method", method)
         assert results(report) == ["PROVED"], report
-    report = analyze(source, "--method", "endpoints")
+    report = analyze(source, "--method", "endpoints", "--domain", "synth")
     assert "x >= -32" in report and results(report) == ["PROVED", "UNKNOWN"], report
-    for method in ("badQueue", "outside"):
+    assert results(analyze(source, "--method", "outside", "--domain", "synth")) == ["UNKNOWN"]
+    assert results(analyze(source, "--method", "outside", "--domain", "assert")) == ["PROVED"]
+    report = analyze(source, "--method", "exitOnly", "--domain", "assert")
+    assert "inductive=[x <= n]" in report and results(report) == ["PROVED"], report
+    report = analyze(source, "--method", "suffix", "--domain", "assert")
+    assert results(report) == ["PROVED", "UNKNOWN"], report
+    for method in ("badQueue", "zeroTrip", "mutual"):
         report = analyze(source, "--method", method)
         assert results(report) == ["UNKNOWN"], report
     assert "fixed domains" in analyze("Count", "--domain", "interval", "--rounds", "2", success=False)
