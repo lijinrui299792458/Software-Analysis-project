@@ -8,10 +8,17 @@ import pascal.taie.language.classes.Modifier;
 import pascal.taie.util.graph.SCC;
 import pascal.taie.util.graph.SimpleGraph;
 
+import java.math.BigInteger;
 import java.util.*;
 
-/** Execute acyclic paths, cutting each single-entry SCC at its header. */
+/** Dispatch SCCs to symbolic iteration or interval propagation. */
 final class SymbolicPaths {
+    static final class Fallback extends RuntimeException {
+        Fallback(String reason) {
+            super(reason);
+        }
+    }
+
     private final IR ir;
     private final Smt smt;
     private final Context z;
@@ -28,6 +35,8 @@ final class SymbolicPaths {
         for (Stmt stmt : ir) {
             cfg.addNode(stmt);
             if (stmt.canFallThrough()) cfg.addEdge(stmt, next(stmt));
+            // SwitchStmt.getTargets() omits the default arm.
+            if (stmt instanceof SwitchStmt sw) cfg.addEdge(stmt, sw.getDefaultTarget());
             if (stmt instanceof JumpStmt jump) {
                 jump.getTargets().forEach(target -> cfg.addEdge(stmt, target));
             }
@@ -39,6 +48,44 @@ final class SymbolicPaths {
     }
 
     void analyze(Domain domain, int rounds, boolean forgetGuards) {
+        int mark = report.size();
+        if (!ir.getExceptionEntries().isEmpty()) {
+            intervalMethod("exception handlers");
+        } else {
+            try {
+                analyzePaths(domain, rounds, forgetGuards);
+            } catch (Fallback failure) {
+                // Restart from the real entry, never a truncated path prefix.
+                report.subList(mark, report.size()).clear();
+                possibleFailures.clear();
+                incoming.clear();
+                intervalMethod(failure.getMessage());
+            }
+        }
+        int count = 0;
+        for (Stmt stmt : ir) {
+            if (!isFailure(stmt)) continue;
+            count++;
+            report.add("Assert L" + stmt.getLineNumber() + " [" + stmt.getIndex() + "]: "
+                    + (possibleFailures.contains(stmt) ? "UNKNOWN" : "PROVED"));
+        }
+        if (count == 0) report.add("No assertion sites in IR");
+    }
+
+    private void intervalMethod(String reason) {
+        var flow = new IntervalFlow(ir, new HashSet<>(ir.getStmts()));
+        var start = new IntervalFlow.Env(Map.of());
+        for (var v : ir.getParams()) {
+            if (v.getType().getName().equals("boolean")) start = start.with(v, Interval.BOOL);
+        }
+        flow.seed(ir.getStmt(0), start);
+        var states = flow.solve(report, "whole method, " + reason);
+        for (Stmt s : states.keySet()) {
+            if (isFailure(s)) possibleFailures.add(s);
+        }
+    }
+
+    private void analyzePaths(Domain domain, int rounds, boolean forgetGuards) {
         if (forgetGuards) report.add("Ablation: back-edge guards omitted during induction");
         var start = new State(new HashMap<>(), z.mkTrue());
         for (Var param : ir.getParams()) start = fresh(start, param, param.getType().getName());
@@ -56,14 +103,6 @@ final class SymbolicPaths {
             }
         }
         if (!incoming.isEmpty()) throw new IllegalStateException("Unprocessed control-flow edges");
-        int count = 0;
-        for (Stmt stmt : ir) {
-            if (!isFailure(stmt)) continue;
-            count++;
-            report.add("Assert L" + stmt.getLineNumber() + " [" + stmt.getIndex() + "]: "
-                    + (possibleFailures.contains(stmt) ? "UNKNOWN" : "PROVED"));
-        }
-        if (count == 0) report.add("No assertion sites in IR");
     }
 
     private List<State> take(Stmt stmt) {
@@ -73,7 +112,7 @@ final class SymbolicPaths {
 
     private void enqueue(Stmt stmt, State state) {
         var states = incoming.computeIfAbsent(stmt, key -> new ArrayList<>());
-        if (states.size() >= 1024) throw new IllegalArgumentException("Too many paths at " + stmt);
+        if (states.size() >= 1024) throw new Fallback("path limit (1024) at [" + stmt.getIndex() + "]");
         states.add(state);
     }
 
@@ -81,27 +120,25 @@ final class SymbolicPaths {
                       List<List<Stmt>> suffix) {
         var heads = body.stream().filter(s -> s == ir.getStmt(0)
                 || cfg.getPredsOf(s).stream().anyMatch(p -> !body.contains(p))).toList();
-        if (heads.size() != 1) throw new IllegalArgumentException("Expected a single loop entry");
-        Stmt head = heads.get(0);
-        var order = iterationOrder(head, body);
-        var entries = take(head);
-        if (entries.isEmpty()) return;
-
         var written = new HashSet<Var>();
         for (var s : body) {
             s.getDef().filter(Var.class::isInstance).map(Var.class::cast).ifPresent(written::add);
         }
-        // Fresh symbols only for loop-carried variables. Constants and immutable
-        // inputs retain their original expressions and path constraints.
-        var vars = new ArrayList<Var>();
-        var header = new State(new LinkedHashMap<>(), z.mkTrue());
-        for (var v : ir.getVars()) {
-            if (entries.stream().anyMatch(e -> !e.values().containsKey(v))) continue;
-            var first = entries.get(0).get(v);
-            if (written.contains(v)) vars.add(v);
-            boolean shared = !written.contains(v) && entries.stream().allMatch(e -> first.equals(e.get(v)));
-            header.values().put(v, shared ? first : z.mkFreshConst(v.getName(), z.getIntSort()));
+        if (heads.size() != 1) {
+            intervalRegion(body, written, "multiple entries (" + heads.size() + ")");
+            return;
         }
+        Stmt head = heads.get(0);
+        var order = iterationOrder(head, body);
+        if (order.size() != body.size()) {
+            intervalRegion(body, written, "nested cycle");
+            return;
+        }
+        var entries = take(head);
+        if (entries.isEmpty()) return;
+        var header = header(entries, written);
+        var vars = new ArrayList<>(header.values().keySet());
+        vars.retainAll(written);
         BoolExpr initial = joinEntries(entries, header, Set.of());
         BoolExpr frame = joinEntries(entries, header, written);
         // Keep loop exits separate from paths that bypassed the loop.
@@ -120,10 +157,89 @@ final class SymbolicPaths {
         var exits = incoming;
         if (goals != null) preview(exits, suffix, goals);
         incoming = outer;
+        int mark = report.size();
         report.add("Loop L" + head.getLineNumber() + " [" + head.getIndex() + "]");
         var invariant = new Invariants(smt, vars, header, initial, frame, back, report).infer(domain, rounds, goals);
+        if (invariant.isEmpty()) {
+            // Discard the speculative exits and reanalyze from all original inputs.
+            report.subList(mark, report.size()).clear();
+            incoming.put(head, entries);
+            intervalRegion(body, written, "induction check inconclusive");
+            return;
+        }
         for (var exit : exits.entrySet()) {
-            for (var state : exit.getValue()) branch(exit.getKey(), state, invariant);
+            for (var state : exit.getValue()) branch(exit.getKey(), state, invariant.get());
+        }
+    }
+
+    private State header(List<State> entries, Set<Var> written) {
+        // Fresh symbols only for loop-carried variables. Constants and immutable
+        // inputs retain their original expressions and path constraints.
+        var header = new State(new LinkedHashMap<>(), z.mkTrue());
+        for (var v : ir.getVars()) {
+            if (entries.stream().anyMatch(e -> !e.values().containsKey(v))) continue;
+            var first = entries.get(0).get(v);
+            boolean shared = !written.contains(v) && entries.stream().allMatch(e -> first.equals(e.get(v)));
+            header.values().put(v, shared ? first : z.mkFreshConst(v.getName(), z.getIntSort()));
+        }
+        return header;
+    }
+
+    private IntervalFlow.Env project(State state) {
+        var bounds = new HashMap<Var, Interval>();
+        state.values().forEach((v, value) -> {
+            if (value instanceof IntNum n) {
+                bounds.put(v, Interval.point(n.getBigInteger()));
+            } else {
+                var lo = smt.minimum(state.guard(), value).orElse(null);
+                var hi = smt.minimum(state.guard(), z.mkUnaryMinus(value)).map(BigInteger::negate).orElse(null);
+                if (lo != null || hi != null) bounds.put(v, new Interval(lo, hi));
+            }
+        });
+        return new IntervalFlow.Env(bounds);
+    }
+
+    private void intervalRegion(Set<Stmt> body, Set<Var> written, String reason) {
+        var flow = new IntervalFlow(ir, body);
+        var entries = new ArrayList<State>();
+        var ordered = body.stream().sorted(Comparator.comparingInt(Stmt::getIndex)).toList();
+        for (var s : ordered) {
+            for (var entry : take(s)) {
+                flow.seed(s, project(entry));
+                entries.add(entry);
+            }
+        }
+        if (entries.isEmpty()) return;
+        var first = ordered.get(0);
+        report.add("Loop L" + first.getLineNumber() + " [" + first.getIndex() + "]");
+        var states = flow.solve(report, reason);
+        var header = header(entries, written);
+        var frame = joinEntries(entries, header, written);
+        for (Stmt target : ir) {
+            if (body.contains(target) || !states.containsKey(target)) continue;
+            var env = new HashMap<>(header.values());
+            var constraints = new ArrayList<BoolExpr>();
+            constraints.add(frame);
+            var ranges = new ArrayList<String>();
+            for (Var v : ir.getVars()) {
+                // Discard every overwritten expression, even when its exit
+                // interval is top. A local may first be defined in this SCC.
+                var range = states.get(target).get(v);
+                if (written.contains(v)) {
+                    env.remove(v);
+                    String type = v.getType().getName();
+                    if (!type.equals("int") && !type.equals("boolean")) continue;
+                    env.put(v, range.singleton() ? z.mkInt(range.lo().toString())
+                            : z.mkFreshConst(v.getName(), z.getIntSort()));
+                }
+                var x = env.get(v);
+                if (x == null || range.equals(Interval.TOP)) continue;
+                if (range.lo() != null) constraints.add(z.mkGe(x, z.mkInt(range.lo().toString())));
+                if (range.hi() != null) constraints.add(z.mkLe(x, z.mkInt(range.hi().toString())));
+                if (!v.isConst() && !v.getName().startsWith("%")) ranges.add(v.getName() + "=" + range);
+            }
+            report.add("  exit [" + target.getIndex() + "] intervals: " + ranges);
+            enqueue(target, new State(env, smt.and(constraints)));
         }
     }
 
@@ -148,8 +264,8 @@ final class SymbolicPaths {
                 }
             }
             if (!incoming.isEmpty()) goals.incomplete();
-        } catch (IllegalArgumentException unsupported) {
-            // The real pass may prune this path. Otherwise it reports the error.
+        } catch (Fallback unsupported) {
+            // The real pass may prune this path. Otherwise it falls back to intervals.
             goals.incomplete();
         }
     }
@@ -183,9 +299,6 @@ final class SymbolicPaths {
                 if (body.contains(t) && t != head && pending.merge(t, -1, Integer::sum) == 0) ready.add(t);
             }
         }
-        if (order.size() != body.size()) {
-            throw new IllegalArgumentException("Nested loop at L" + head.getLineNumber());
-        }
         return order;
     }
 
@@ -195,7 +308,7 @@ final class SymbolicPaths {
 
     private State fresh(State state, Var var, String type) {
         if (!type.equals("int") && !type.equals("boolean")) {
-            throw new IllegalArgumentException("Unsupported scalar type " + type);
+            throw new Fallback("Unsupported scalar type " + type);
         }
         var x = z.mkFreshConst(var.getName(), z.getIntSort());
         state.values().put(var, x);
@@ -223,6 +336,17 @@ final class SymbolicPaths {
         }
         if (s instanceof Goto jump) {
             enqueue(jump.getTarget(), state);
+            return;
+        }
+        if (s instanceof SwitchStmt jump) {
+            var x = state.get(jump.getVar());
+            var cases = new ArrayList<BoolExpr>();
+            for (var arm : jump.getCaseTargets()) {
+                var test = z.mkEq(x, z.mkInt(arm.first()));
+                cases.add(test);
+                branch(arm.second(), state, test);
+            }
+            branch(jump.getDefaultTarget(), state, z.mkNot(smt.or(cases)));
             return;
         }
         if (s instanceof If jump) {
@@ -263,14 +387,11 @@ final class SymbolicPaths {
                 }
                 default -> throw unsupported(s);
             });
-        } else if (s instanceof LoadField f && f.isStatic()
-                && f.getFieldRef().getName().equals("$assertionsDisabled")
-                && Modifier.hasSynthetic(f.getFieldRef().resolve().getModifiers())) {
+        } else if (s instanceof LoadField f && isAssertionFlag(f)) {
             env.put(f.getLValue(), z.mkInt(0));
         } else if (s instanceof Invoke call && call.isStatic()) {
             var ref = call.getMethodRef();
-            if (ref.getDeclaringClass().getName().equals("benchmark.internal.Benchmark")
-                    && ref.getName().equals("assume")) {
+            if (isAssume(call)) {
                 var arg = state.get(call.getInvokeExp().getArg(0));
                 branch(next(s), state, z.mkEq(arg, z.mkInt(1)));
                 return;
@@ -282,7 +403,17 @@ final class SymbolicPaths {
         enqueue(next(s), state);
     }
 
-    private static IllegalArgumentException unsupported(Stmt stmt) {
-        return new IllegalArgumentException("Unsupported IR at L" + stmt.getLineNumber() + ": " + stmt);
+    static boolean isAssertionFlag(LoadField f) {
+        return f.isStatic() && f.getFieldRef().getName().equals("$assertionsDisabled")
+                && Modifier.hasSynthetic(f.getFieldRef().resolve().getModifiers());
+    }
+
+    static boolean isAssume(Invoke call) {
+        return call.isStatic() && call.getMethodRef().getDeclaringClass().getName().equals("benchmark.internal.Benchmark")
+                && call.getMethodRef().getName().equals("assume");
+    }
+
+    private static Fallback unsupported(Stmt stmt) {
+        return new Fallback("Unsupported IR at L" + stmt.getLineNumber() + ": " + stmt);
     }
 }

@@ -1,4 +1,5 @@
 """End-to-end checks of the relational mode, including negative controls."""
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -177,6 +178,114 @@ class Cases {
         }
         assert x == 8*n;
     }
+    static void bypass(boolean skip, int n) {
+        int x = 7, i = 0;
+        if (!skip) {
+            while (i < 4) {
+                int j = 3;
+                while (j > 0) {
+                    j--;
+                    x = n % 10;
+                }
+                i++;
+            }
+        }
+        assert skip || i == 4;
+        assert i == 4;
+        assert x == 7;
+    }
+    static void breaks(int n) {
+        int i = 0;
+        outer: while (i < n) {
+            i++;
+            int j = 0;
+            while (j < 4) {
+                j++;
+                if (read() == 0) continue;
+                if (read() == 1) break outer;
+                assert j <= 4;
+                assert j < 4;
+            }
+        }
+        assert i >= 0;
+        assert i > 0;
+    }
+    static void maxSwitch(int x) {
+        switch (x) {
+            case 2147483645:
+            case 2147483646:
+            case 2147483647:
+                assert false;
+                break;
+            default:
+                assert x != Integer.MAX_VALUE;
+        }
+    }
+    static void switches(int n) {
+        int x = 0;
+        while (read() != 0) {
+            switch (n) {
+                case 1: x = 1; break;
+                case 2: x = 2; break;
+                case 3: x = 3; break;
+                default: x = 4;
+            }
+        }
+        assert x <= 4;
+        assert x < 4;
+    }
+    static void caught(int n) {
+        int x = 0;
+        try {
+            switch (n) {
+                case -100: x = 1; break;
+                case 200: x = 2; break;
+                default: x = 3;
+            }
+            read();
+        } catch (RuntimeException e) {
+            x = 4;
+        }
+        assert x >= 1 && x <= 4;
+        assert x != 4;
+        assert x != 3;
+    }
+    static void dynamic(int n) {
+        String label = "n=" + n;
+        int x = 0;
+        while (x < 5) x++;
+        assert x == 5;
+        assert label.length() > 0;
+    }
+    static void forget(int n) {
+        int x = 0;
+        while (read() != 0) x = n % 10;
+        assert x == 0;
+    }
+    static void explosion() {
+        int x = 0;
+        if (read() != 0) x++;
+        if (read() != 0) x++;
+        if (read() != 0) x++;
+        if (read() != 0) x++;
+        if (read() != 0) x++;
+        if (read() != 0) x++;
+        if (read() != 0) x++;
+        if (read() != 0) x++;
+        if (read() != 0) x++;
+        if (read() != 0) x++;
+        if (read() != 0) x++;
+        assert x >= 0 && x <= 11;
+        assert x < 11;
+    }
+    static void irreducible(boolean direct) {
+        int x = 4;
+        if (!direct) x = 0;
+        while (x < 4) x += 2;
+        assert x >= 4;
+        if (direct) assert x == 4;
+        else assert x == 6;
+    }
     static void nested(int n) {
         int x = 0, y = 0;
         while (x < n) { x++; while (y < x) y++; }
@@ -188,7 +297,36 @@ class Cases {
     assert report.count("Loop L") == 2 and results(report) == ["PROVED", "PROVED"], report
     report = analyze(source, "--method", "branches")
     assert results(report) == ["PROVED", "UNKNOWN", "UNKNOWN"], report
-    assert "Nested loop" in analyze(source, "--method", "nested", success=False)
+    report = analyze("Nested")
+    assert "interval fallback: nested cycle" in report and "assert: inductive=" in report, report
+    assert results(report) == ["PROVED", "PROVED", "PROVED", "UNKNOWN"], report
+    for method, reason, expected in (
+        ("nested", "nested cycle", ["UNKNOWN"]),
+        ("bypass", "interval fallback: nested cycle", ["PROVED", "UNKNOWN", "UNKNOWN"]),
+        ("breaks", "nested cycle", ["PROVED", "UNKNOWN", "PROVED", "UNKNOWN"]),
+        ("maxSwitch", "Entry:", ["UNKNOWN", "PROVED"]),
+        ("switches", "Loop L", ["PROVED", "UNKNOWN"]),
+        ("caught", "exception handlers", ["PROVED", "UNKNOWN", "UNKNOWN"]),
+        ("dynamic", "whole method", ["PROVED", "UNKNOWN"]),
+        ("forget", "whole method", ["UNKNOWN"]),
+        ("explosion", "path limit", ["PROVED", "UNKNOWN"]),
+    ):
+        report = analyze(source, "--method", method)
+        assert reason in report and results(report) == expected, report
+    # Create a genuine two-entry SCC by changing one branch in Tai-e IR.
+    build = ROOT / "Tai-e/build"
+    jar, = build.glob("tai-e-all-*.jar")
+    classes = Path(work) / "classes"
+    subprocess.run(["javac", "-g", "-d", classes, source], cwd=work, check=True)
+    subprocess.run(["javac", "-proc:none", "-cp", jar, "-d", work, ROOT / "tests/Irreducible.java"],
+                   cwd=work, check=True)
+    run = subprocess.run(["java", f"-Djava.library.path={build / 'smt-native'}",
+                          "-cp", os.pathsep.join([str(jar), work]), "pku.relational.Irreducible", classes],
+                         cwd=work, text=True, capture_output=True)
+    assert run.returncode == 0, (run.stdout, run.stderr)
+    assert "multiple entries (2)" in run.stdout, run.stdout
+    assert results(run.stdout) == ["PROVED", "UNKNOWN", "UNKNOWN"], run.stdout
+
     fixed = analyze("Window", "--domain", "octagon")
     assert "sent >= ack" in fixed and "round 1" not in fixed, fixed
     assert results(fixed) == ["UNKNOWN"], fixed

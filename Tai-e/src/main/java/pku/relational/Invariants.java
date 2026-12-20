@@ -62,7 +62,7 @@ final class Invariants {
         return provedGoals.isEmpty() ? base : z.mkAnd(base, smt.and(provedGoals));
     }
 
-    BoolExpr infer(Domain domain, int rounds, AssertionGoals goals) {
+    Optional<BoolExpr> infer(Domain domain, int rounds, AssertionGoals goals) {
         var result = refine(domain, rounds, goals);
         // Recheck initiation and consecution of the final conjunction,
         // independently of how candidates were selected and simplified.
@@ -72,11 +72,7 @@ final class Invariants {
             if (!provedGoals.isEmpty()) post = z.mkAnd(post, goals.post(smt.and(provedGoals), p));
             inductive &= smt.impossible(result, p.guard(), z.mkNot(post));
         }
-        if (!inductive) {
-            report.add("  induction check inconclusive, discarding inferred bounds");
-            return frame;
-        }
-        return result;
+        return inductive ? Optional.of(result) : Optional.empty();
     }
 
     private record Failure(BoolExpr goal, State path, Map<Var, BigInteger> point) {}

@@ -50,14 +50,14 @@ public class TableSwitch extends SwitchStmt {
 
     @Override
     public List<Integer> getCaseValues() {
-        return IntStream.range(lowIndex, highIndex + 1)
+        return IntStream.rangeClosed(lowIndex, highIndex)
                 .boxed()
                 .toList();
     }
 
     @Override
     public List<Pair<Integer, Stmt>> getCaseTargets() {
-        return IntStream.range(lowIndex, highIndex + 1)
+        return IntStream.rangeClosed(lowIndex, highIndex)
                 .mapToObj(i -> new Pair<>(i,
                         targets == null ? null : targets.get(i - lowIndex)))
                 .toList();

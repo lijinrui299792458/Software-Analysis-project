@@ -12,7 +12,7 @@ import java.util.Map;
 record State(Map<Var, Expr<IntSort>> values, BoolExpr guard) {
     Expr<IntSort> get(Var var) {
         var value = values.get(var);
-        if (value == null) throw new IllegalArgumentException("Missing value for " + var);
+        if (value == null) throw new SymbolicPaths.Fallback("Missing value for " + var);
         return value;
     }
 

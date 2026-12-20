@@ -36,9 +36,6 @@ public final class RelationalAnalysis extends ProgramAnalysis<Void> {
         }
         var domain = Domain.valueOf(getOptions().getString("domain").toUpperCase(Locale.ROOT));
         var ir = entry.getIR();
-        if (!ir.getExceptionEntries().isEmpty()) {
-            throw new IllegalArgumentException("Exception handlers are unsupported");
-        }
         var report = new ArrayList<String>();
         report.add("Entry: " + entry.getSignature());
         report.add("Semantics: mathematical integers, fresh call results, assertions enabled");
