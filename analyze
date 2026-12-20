@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Compile the requested Java sources and run one PKU analysis in isolation."""
+
+import argparse
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+TAIE = ROOT / "Tai-e"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Analyze Java source with Tai-e and the PKU solvers.")
+    parser.add_argument("mode", choices=["static", "symbolic", "relational"],
+                        help="signs and points-to sets, symbolic execution, or loop invariants")
+    parser.add_argument("source", type=Path, help="a .java file or a source directory")
+    parser.add_argument("--entry", help="fully qualified class name (required for directories)")
+    parser.add_argument("-o", "--output", type=Path, help="write the report to a file instead of stdout")
+    parser.add_argument("-v", "--verbose", action="store_true", help="show Tai-e logs on stderr")
+    group = parser.add_argument_group("symbolic and relational analysis")
+    group.add_argument("--method", help="static entry method (default: simple class name)")
+    parser.add_argument("--rounds", type=int, help="relational refinement rounds (default 3, 0 for intervals)")
+    group = parser.add_argument_group("symbolic execution")
+    group.add_argument("--line", type=int, help="target a source line in the entry method")
+    group.add_argument("--on-reach", action="store_true", help="accept a hit without requiring a normal return")
+    args = parser.parse_args()
+    source = args.source.resolve()
+    if source.is_dir():
+        if not args.entry:
+            parser.error("specify --entry package.Class for a source directory")
+        sources = sorted(source.rglob("*.java"))
+        if not sources:
+            parser.error(f"no Java sources in {source}")
+    elif source.is_file() and source.suffix == ".java":
+        sources = [source]
+    else:
+        parser.error(f"expected a Java source file or directory: {source}")
+    if args.output and args.output.resolve() in sources:
+        parser.error("output would overwrite an input source")
+    if args.mode == "static" and args.method:
+        parser.error("--method requires symbolic or relational mode")
+    if args.mode != "symbolic" and (args.line is not None or args.on_reach):
+        parser.error("--line and --on-reach require symbolic mode")
+    if args.rounds is not None and (args.mode != "relational" or not 0 <= args.rounds <= 20):
+        parser.error("--rounds requires relational mode and a value from 0 to 20")
+    if args.method is not None and not args.method.replace("$", "_").isidentifier():
+        parser.error("expected a method name")
+    if args.line is not None and args.line < 1:
+        parser.error("--line must be positive")
+
+    jars = list((TAIE / "build").glob("tai-e-all-*.jar"))
+    if len(jars) != 1:
+        parser.error(f"run 'make clean build' in {ROOT} to build the analyzer")
+    with tempfile.TemporaryDirectory(prefix="sa-proj-") as tmp:
+        work = Path(tmp)
+        classes = work / "classes"
+        subprocess.run(["javac", "--release", "17", "-g", "-proc:none", "-encoding", "UTF-8",
+                        "-sourcepath", ROOT / "support", "-d", classes, *sources], cwd=work, check=True)
+        names = {".".join(p.relative_to(classes).with_suffix("").parts) for p in classes.rglob("*.class")}
+        entry = args.entry
+        if entry is None:
+            matches = [name for name in names if name.split(".")[-1] == source.stem]
+            if len(matches) != 1:
+                parser.error("cannot infer the entry class, specify --entry package.Class")
+            entry = matches[0]
+        if entry not in names:
+            parser.error(f"entry class not found: {entry}")
+
+        command = ["java", f"-Djava.library.path={TAIE / 'build/smt-native'}",
+                   "-jar", jars[0], "-acp", classes, "--output", "report.txt"]
+        if args.mode == "static":
+            command += ["-m", entry, "-a", "pku-static"]
+        else:
+            method = args.method or entry.split(".")[-1]
+            if args.mode == "relational":
+                rounds = 3 if args.rounds is None else args.rounds
+                analysis = f"pku-rel=method:'{method}';rounds:{rounds}"
+            else:
+                analysis = (f"pku-se=method:'{method}';line:{args.line or 0};"
+                            f"require-return:{str(not args.on_reach).lower()}")
+            command += ["--input-classes", entry, "-a", analysis]
+        with (work / "log").open("w+") as log:
+            result = subprocess.run(command, cwd=work, stdout=log, stderr=subprocess.STDOUT)
+            if args.verbose or result.returncode:
+                log.seek(0)
+                details = log.read()
+                if not args.verbose:
+                    causes = [line for line in details.splitlines()
+                              if line.startswith(("Exception in thread ", "Caused by: "))]
+                    if causes:
+                        details = f"analyze: {causes[-1].split(': ', 1)[-1]} (use -v for details)\n"
+                sys.stderr.write(details)
+            result.check_returncode()
+        report = (work / "report.txt").read_text(encoding="utf-8")
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(report, encoding="utf-8")
+        else:
+            sys.stdout.write(report)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except OSError as error:
+        sys.exit(f"analyze: {error}")
