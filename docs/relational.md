@@ -111,7 +111,7 @@ b' < r' + 4
 | [Refine](../examples/relational/Refine.java) | 一轮和两轮的区别 | 第一轮得到增长上下界，第二轮证明 `z == 5*x` |
 | [Negative](../examples/relational/Negative.java) | 一个可失败的断言 | 步长改为 2 或 4 后，能证明 `y <= 4*x`，对 `y <= 3*x` 报告 UNKNOWN |
 
-`--rounds` 接受 0 到 20，控制每个循环最多执行多少轮合成。0 只计算区间。每一轮的 `paths` 表示在当前不变量下仍需考虑的回边路径数和初始符号回边路径总数。`counterexamples` 统计求解器为排除候选模板找到的反例转移，未计入每条路径的初始样本。`new` 列出这一轮新增的关系。用 `-o output/report.txt` 保存报告。
+`--rounds` 接受 0 到 20，控制单切分点的合成轮数或多切分点的模板精化轮数。0 只计算区间。每一轮的 `paths` 表示在当前不变量下仍需考虑的回边路径数和初始符号回边路径总数。`counterexamples` 统计求解器为排除候选模板找到的反例转移，未计入每条路径的初始样本。`new` 列出这一轮新增的关系。用 `-o output/report.txt` 保存报告。
 
 `Assert L16 [24]` 对应第 16 行、第 24 号 IR 语句的断言失败块。PROVED 表示所有通往失败块的路径都不可满足，断言位置不可达时也会成立。UNKNOWN 可能来自真实错误、抽象精度不足或求解器未能判定。分析器不会将抽象状态里的可行模型当作真实反例。断言按顺序执行，较早的断言失败后不再继续。断言结论写在报告中，进程退出码只表示分析是否顺利完成。
 
@@ -119,7 +119,7 @@ b' < r' + 4
 
 默认模式先执行[断言提取与辅助关系搜索](../README.md#算法流程)。以下第 3 至 5 步描述 `synth` 的完整枚举过程，当目标仍未解决且循环变量不超过 8 个时，`guided` 也会调用它。
 
-1. [SymbolicPaths](../Tai-e/src/main/java/pku/relational/SymbolicPaths.java) 从 Tai-e IR 构建控制流图，按强连通分量的拓扑顺序分析。对于单入口且切断返回入口的边后无环的分量，把循环头作为切分点，先合并从外部到达的状态，再用新的循环头符号执行一次循环体。每条回边保存路径条件和更新表达式，出口单独保留。多轮精化复用同一组公式。
+1. [SymbolicPaths](../Tai-e/src/main/java/pku/relational/SymbolicPaths.java) 从 Tai-e IR 构建控制流图，按强连通分量的拓扑顺序分析。为每个有环分量选出覆盖所有环的切分点。从各切分点执行到下一个切分点或出口，保存路径条件和更新表达式。多个切分点时使用下节的逐模板区间传播。只有一个切分点时，下面的步骤复用同一组回边公式。
 2. [Invariants](../Tai-e/src/main/java/pku/relational/Invariants.java) 求每个循环变量在所有入口上的上下界。若某条可行回边会越过某个端点，就把这个端点放宽到无穷，迭代至稳定。再用入口与一步后继的并集做一次收窄。例如 `while (x < 10) x++` 可以恢复上界 10。
 3. [Template](../Tai-e/src/main/java/pku/relational/Template.java) 与 Invariants 枚举一至三变量线性表达式。每个非零整数系数绝对值至多 5，三变量的绝对值之和至多 7。首项为正，系数最大公约数为 1。对所有首次入口求界，优先验证入口固定的等式，然后按从强到弱的顺序尝试能包含全部入口的上下界。
 4. 对候选 `P`，检查 `A(X) ∧ P(X) ∧ T(X,X') ∧ ¬P(X')`。其中 `A` 是轮初已知条件，`T` 是一条带守卫的更新。每对模型中的前后状态都能筛掉一批候选。仅当全部回边的查询都不可满足时才接受。系数由程序枚举，求解器验证已选定的候选。
@@ -129,20 +129,52 @@ b' < r' + 4
 ## 嵌套循环与多入口循环
 
 ```bash
-./analyze relational examples/relational/Nested.java
+./analyze relational examples/relational/NestedSync.java --domain interval
+./analyze relational examples/relational/NestedSync.java --domain synth
+./analyze relational examples/relational/NestedSync.java
 ```
 
-在 [Nested](../examples/relational/Nested.java) 中，切断外层循环的回边后还有一个内层环。报告中的 `interval fallback: nested cycle` 表示 [IntervalFlow](../Tai-e/src/main/java/pku/relational/IntervalFlow.java) 在这整个强连通分量上逐语句传播区间。内层出口的 `j == 3`、外层出口的 `i == 4` 都能证明。之后的简单循环恢复关系分析，证明 `y == 2*x`，但允许零次迭代，因此 `x > 0` 为 `UNKNOWN`。
+[NestedSync](../examples/relational/NestedSync.java) 的内层循环让 `y` 追上 `x`。仅用区间时最后的等式为 `UNKNOWN`，独立生成候选的 `synth` 和使用断言提示的 `guided` 均为 `PROVED`。一次默认运行的报告如下。
 
-多入口分量使用相同的工作队列，每个入口按实际目标分别初始化。[双入口测试](../tests/Irreducible.java) 将一条跳转直接指向循环体，跳过第一次条件判断，验证从两个入口都能到达的断言。回退区域只记录每个变量的上下界，`--rounds` 不影响这些区域。详见[传播和收敛规则](../README.md#复杂控制流的区间回退)。
+```text
+Loop L6 [4] cutpoints=[4, 6], entries=1
+  cutpoint bounds, statements=5, steps=23
+  template round 1: visits=1, queries=23
+  cutpoint [4] template intervals: [(x - y) in [0, 0]]
+  cutpoint [6] template intervals: [(x - y) in [0, 1]]
+Assert L10 [12]: PROVED
+```
+
+这里仅追踪了一个额外表达式 `P = x - y`。外层头的区间为 `[0, 0]`。`x++` 后 P 变为 1，内层每次在 `P > 0` 时执行 `y++`，使 P 减一。内层头因此为 `[0, 1]`。退出时还满足 `P <= 0`，所以返回外层时 P 恢复为 0。详见[工作队列、扩大与收窄](../README.md#多个切分点如何传播模板区间)。
+
+### 多切分点的两轮精化
+
+```bash
+./analyze relational examples/relational/NestedRefine.java --rounds 1
+./analyze relational examples/relational/NestedRefine.java --rounds 2
+```
+
+[NestedRefine](../examples/relational/NestedRefine.java) 在内层退出后判断 `y > x`。若为真就清零 `z`，否则将 `z` 加 7。第一轮追踪各表达式时只能用轮初已知的区间。即使同轮发现了 `y - x` 的边界，它也要等到复查通过后才会用于其他表达式。
+
+| 外层循环头 | 第一轮 | 第二轮 |
+| --- | --- | --- |
+| `y - x` | `[0, 0]` | 保留 |
+| `z - 7*x` | `[-∞, 0]` | `[0, 0]` |
+| `assert z == 7*x` | UNKNOWN | PROVED |
+
+第二轮利用内层头的 `y - x ∈ [-1, 0]` 排除清零路径。一次运行中，第一轮在 74 个模板后触发查询预算，第二轮只需重试目标表达式。访问数会随运行环境变化。预算检查发生在模板之间，已经得到的结果仍需验证。
+
+### 多入口
+
+[双入口测试](../tests/Irreducible.java) 在 Tai-e IR 中把一条外部跳转直接指向 `y++`，跳过首次条件判断和 `x++`。正常路径以 `x = y = 0` 进入循环头，第二条路径以 `x = 6, y = 5` 进入循环体。同一表达式 `y - x` 在循环头为 `[0, 0]`，在第二入口为 `[-1, -1]`。出口处能证明 `x == y`，同时保留 `x = 4` 和 `x = 6` 两种可能。运行 `python3 tests/relational.py` 可复现。
 
 ## 语义和限制
 
-- 入口须是无歧义的静态方法，参数支持 `int`、`boolean`。支持局部标量、加减、取负、常数乘法、比较、分支、`switch` 和任意形状的循环。模板只在循环内有定义、且在每条外部入口路径都已有值的变量上合成。
+- 入口须是无歧义的静态方法，参数支持 `int`、`boolean`。支持局部标量、加减、取负、常数乘法、比较、分支、`switch` 和任意形状的循环。单切分点枚举使用循环中有定义、且在每条外部入口路径都已有值的变量。多切分点允许局部变量在分量内首次赋值，进入时缺失的值保持无约束。
 - 按数学整数解释 IR，忽略 Java 溢出。有异常处理表时，整方法改用区间分析，把每条受保护语句的执行前状态传播到所有覆盖它的处理器，可能引入额外路径。javac 和 Tai-e 可能先折叠常量、消除变量或断言。请使用普通的 `assert condition;`，报告只覆盖 IR 中保留的断言失败块。
 - 对普通静态调用不进入被调方法，正常返回时不修改调用者的其他局部变量，整数和布尔返回值均视为任意值。`import static benchmark.internal.Benchmark.assume;` 引入专用标记，`assume(condition)` 只保留条件成立的路径。该约定仅用于关系分析。
-- 符号执行遇到不支持的 IR 时，从入口重做整方法区间分析。区间运算能估计有限区间的乘积，除法、取模、数组和一般字段读取等未知结果会清除目标变量的旧区间。不建模堆。该模式不证明终止性。
-- 正式符号执行在每个位置最多保存 1024 条路径，超限则从方法入口重做区间分析。超过 8 个循环变量只跳过全局枚举。`guided` 仍能验证断言和守卫候选、做局部合成。单次 SMT 查询超时设为 2 秒，未知结果不能用于证明。大程序仍可能因路径数量或模板数量而变慢。
+- 分量内提取符号路径遇到不支持的 IR 时，对该分量做区间分析。分量外遇到此类语句时，从方法入口重算。区间运算能估计有限区间的乘积，除法、取模、数组和一般字段读取等未知结果会清除目标变量的旧区间。不建模堆。该模式不证明终止性。
+- 正式符号执行在每个位置最多保存 1024 条路径，超限则按[所在范围回退](../README.md#区间传播和回退)。超过 8 个循环变量只跳过全局枚举。`guided` 仍能验证断言和守卫候选，单切分点时还可做局部合成。单次 SMT 查询超时设为 2 秒，未知结果不能用于证明。大程序仍可能因路径数量或模板数量而变慢。
 
 更多例子见[能力边界](../README.md#能力边界)，包括超出系数范围的关系、奇偶性和依赖分支的增长率。
 

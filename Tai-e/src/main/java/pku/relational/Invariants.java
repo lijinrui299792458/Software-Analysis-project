@@ -9,7 +9,7 @@ import java.util.*;
 /** Infer fixed bounds, then search for inductive affine predicates. */
 final class Invariants {
     private static final int CONSTANT_LIMIT = 32;
-    private static final int GLOBAL_LIMIT = 8;
+    static final int GLOBAL_LIMIT = 8;
     private static final int LOCAL_TRIPLES = 5;
     private static final int GUARD_PASSES = 3;
 

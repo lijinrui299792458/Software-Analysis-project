@@ -11,7 +11,7 @@ import pascal.taie.util.graph.SimpleGraph;
 import java.math.BigInteger;
 import java.util.*;
 
-/** Dispatch SCCs to symbolic iteration or interval propagation. */
+/** Extract symbolic paths between cutpoints in each cyclic SCC. */
 final class SymbolicPaths {
     static final class Fallback extends RuntimeException {
         Fallback(String reason) {
@@ -79,7 +79,7 @@ final class SymbolicPaths {
             if (v.getType().getName().equals("boolean")) start = start.with(v, Interval.BOOL);
         }
         flow.seed(ir.getStmt(0), start);
-        var states = flow.solve(report, "whole method, " + reason);
+        var states = flow.solve(report, "interval fallback: whole method, " + reason);
         for (Stmt s : states.keySet()) {
             if (isFailure(s)) possibleFailures.add(s);
         }
@@ -118,57 +118,106 @@ final class SymbolicPaths {
 
     private void loop(Set<Stmt> body, Domain domain, int rounds, boolean forgetGuards,
                       List<List<Stmt>> suffix) {
-        var heads = body.stream().filter(s -> s == ir.getStmt(0)
-                || cfg.getPredsOf(s).stream().anyMatch(p -> !body.contains(p))).toList();
+        var entries = new LinkedHashMap<Stmt, List<State>>();
         var written = new HashSet<Var>();
-        for (var s : body) {
+        for (var s : body.stream().sorted(Comparator.comparingInt(Stmt::getIndex)).toList()) {
+            if (s == ir.getStmt(0) || cfg.getPredsOf(s).stream().anyMatch(p -> !body.contains(p))) {
+                entries.put(s, take(s));
+            }
             s.getDef().filter(Var.class::isInstance).map(Var.class::cast).ifPresent(written::add);
         }
-        if (heads.size() != 1) {
-            intervalRegion(body, written, "multiple entries (" + heads.size() + ")");
-            return;
+        var all = entries.values().stream().flatMap(Collection::stream).toList();
+        if (all.isEmpty()) return;
+        var cuts = new LinkedHashSet<>(entries.keySet());
+        var order = cutOrder(body, cuts);
+        var head = cuts.iterator().next();
+        var header = header(all, written);
+        // Use a common symbolic vocabulary, with a separate predicate at each
+        // cutpoint. A local may first be assigned between two cutpoints.
+        if (cuts.size() > 1) {
+            for (var v : ir.getVars()) {
+                if (written.contains(v)) {
+                    header.values().computeIfAbsent(v, k -> z.mkFreshConst(k.getName(), z.getIntSort()));
+                }
+            }
         }
-        Stmt head = heads.get(0);
-        var order = iterationOrder(head, body);
-        if (order.size() != body.size()) {
-            intervalRegion(body, written, "nested cycle");
-            return;
-        }
-        var entries = take(head);
-        if (entries.isEmpty()) return;
-        var header = header(entries, written);
         var vars = new ArrayList<>(header.values().keySet());
         vars.retainAll(written);
-        BoolExpr initial = joinEntries(entries, header, Set.of());
-        BoolExpr frame = joinEntries(entries, header, written);
-        // Keep loop exits separate from paths that bypassed the loop.
-        var goals = domain.usesAssertions() && (domain == Domain.ASSERT || rounds > 0)
-                ? new AssertionGoals(z, header, vars) : null;
-        var outer = incoming;
-        incoming = new LinkedHashMap<>();
-        enqueue(head, new State(new HashMap<>(header.values()), z.mkTrue()));
-        for (Stmt s : order) {
-            for (State state : take(s)) step(s, state, goals);
-        }
-        var back = take(head);
-        // Overapproximation for the controlled experiment. Exit paths and
-        // assertion checks retain their original guards in both modes.
-        if (forgetGuards) back = back.stream().map(p -> new State(p.values(), z.mkTrue())).toList();
-        var exits = incoming;
-        if (goals != null) preview(exits, suffix, goals);
-        incoming = outer;
+        var frame = joinEntries(all, header, written);
+        report.add("Loop L" + head.getLineNumber() + " [" + head.getIndex() + "]"
+                + " cutpoints=" + cuts.stream().map(Stmt::getIndex).toList() + ", entries=" + entries.size());
         int mark = report.size();
-        report.add("Loop L" + head.getLineNumber() + " [" + head.getIndex() + "]");
-        var invariant = new Invariants(smt, vars, header, initial, frame, back, report).infer(domain, rounds, goals);
-        if (invariant.isEmpty()) {
-            // Discard the speculative exits and reanalyze from all original inputs.
+        var segments = new LinkedHashMap<Stmt, Segment>();
+        Map<Stmt, BoolExpr> invariants;
+        Map<Stmt, IntervalFlow.Env> flow = null;
+        try {
+            for (var cut : cuts) {
+                var goals = domain.usesAssertions() && (domain == Domain.ASSERT || rounds > 0)
+                        ? new AssertionGoals(z, header, vars) : null;
+                segments.put(cut, trace(cut, cuts, order, header, goals, forgetGuards, suffix));
+            }
+            if (cuts.size() == 1) {
+                // The original search specializes the same edge obligations
+                // to one predicate and self-transitions.
+                var segment = segments.get(head);
+                var initial = joinEntries(all, header, Set.of());
+                var back = segment.edges().getOrDefault(head, List.of());
+                var predicate = new Invariants(smt, vars, header, initial, frame, back, report)
+                        .infer(domain, rounds, segment.goals());
+                invariants = Map.of(head, predicate.orElseThrow(() -> new Fallback("induction check inconclusive")));
+            } else {
+                flow = intervals(body, entries, "cutpoint bounds");
+                var base = new LinkedHashMap<Stmt, BoolExpr>();
+                var initial = new LinkedHashMap<Stmt, BoolExpr>();
+                for (var cut : cuts) {
+                    base.put(cut, z.mkAnd(frame, bounds(header, flow.get(cut))));
+                    initial.put(cut, joinEntries(entries.getOrDefault(cut, List.of()), header, Set.of()));
+                }
+                invariants = new TemplateFlow(smt, header, vars, segments, base, IntervalFlow.thresholds(ir), report)
+                        .infer(initial, domain, rounds);
+            }
+        } catch (Fallback failure) {
             report.subList(mark, report.size()).clear();
-            incoming.put(head, entries);
-            intervalRegion(body, written, "induction check inconclusive");
+            flow = intervals(body, entries, "interval fallback: " + failure.getMessage());
+            intervalExits(body, written, header, frame, flow);
             return;
         }
-        for (var exit : exits.entrySet()) {
-            for (var state : exit.getValue()) branch(exit.getKey(), state, invariant.get());
+        for (var source : cuts) {
+            for (var exit : segments.get(source).exits().entrySet()) {
+                for (var state : exit.getValue()) {
+                    var condition = invariants.get(source);
+                    if (flow != null) condition = z.mkAnd(condition, bounds(state, flow.get(exit.getKey())));
+                    branch(exit.getKey(), state, condition);
+                }
+            }
+        }
+    }
+
+    record Segment(Map<Stmt, List<State>> edges, Map<Stmt, List<State>> exits, AssertionGoals goals) {}
+
+    // Execute the source once. All subsequent arrivals at any cutpoint
+    // (including a self-loop) remain in the inbox until we collect the edges.
+    private Segment trace(Stmt source, Set<Stmt> cuts, List<Stmt> order, State header,
+                          AssertionGoals goals, boolean forgetGuards, List<List<Stmt>> suffix) {
+        var outer = incoming;
+        incoming = new LinkedHashMap<>();
+        try {
+            step(source, new State(new HashMap<>(header.values()), z.mkTrue()), goals);
+            for (Stmt s : order) {
+                for (State state : take(s)) step(s, state, goals);
+            }
+            var edges = new LinkedHashMap<Stmt, List<State>>();
+            for (var target : cuts) {
+                var paths = take(target);
+                if (paths.isEmpty()) continue;
+                if (forgetGuards) paths = paths.stream().map(p -> new State(p.values(), z.mkTrue())).toList();
+                edges.put(target, paths);
+            }
+            var exits = incoming;
+            if (goals != null) preview(exits, suffix, goals);
+            return new Segment(edges, exits, goals);
+        } finally {
+            incoming = outer;
         }
     }
 
@@ -199,27 +248,29 @@ final class SymbolicPaths {
         return new IntervalFlow.Env(bounds);
     }
 
-    private void intervalRegion(Set<Stmt> body, Set<Var> written, String reason) {
+    private Map<Stmt, IntervalFlow.Env> intervals(Set<Stmt> body, Map<Stmt, List<State>> entries,
+                                                  String label) {
         var flow = new IntervalFlow(ir, body);
-        var entries = new ArrayList<State>();
-        var ordered = body.stream().sorted(Comparator.comparingInt(Stmt::getIndex)).toList();
-        for (var s : ordered) {
-            for (var entry : take(s)) {
-                flow.seed(s, project(entry));
-                entries.add(entry);
-            }
-        }
-        if (entries.isEmpty()) return;
-        var first = ordered.get(0);
-        report.add("Loop L" + first.getLineNumber() + " [" + first.getIndex() + "]");
-        var states = flow.solve(report, reason);
-        var header = header(entries, written);
-        var frame = joinEntries(entries, header, written);
+        entries.forEach((s, paths) -> paths.forEach(p -> flow.seed(s, project(p))));
+        return flow.solve(report, label);
+    }
+
+    private BoolExpr bounds(State state, IntervalFlow.Env env) {
+        if (env == null) return z.mkFalse();
+        var terms = new ArrayList<BoolExpr>();
+        state.values().forEach((v, x) -> {
+            var range = env.get(v);
+            if (range.lo() != null) terms.add(z.mkGe(x, z.mkInt(range.lo().toString())));
+            if (range.hi() != null) terms.add(z.mkLe(x, z.mkInt(range.hi().toString())));
+        });
+        return smt.and(terms);
+    }
+
+    private void intervalExits(Set<Stmt> body, Set<Var> written, State header, BoolExpr frame,
+                               Map<Stmt, IntervalFlow.Env> states) {
         for (Stmt target : ir) {
             if (body.contains(target) || !states.containsKey(target)) continue;
             var env = new HashMap<>(header.values());
-            var constraints = new ArrayList<BoolExpr>();
-            constraints.add(frame);
             var ranges = new ArrayList<String>();
             for (Var v : ir.getVars()) {
                 // Discard every overwritten expression, even when its exit
@@ -232,14 +283,12 @@ final class SymbolicPaths {
                     env.put(v, range.singleton() ? z.mkInt(range.lo().toString())
                             : z.mkFreshConst(v.getName(), z.getIntSort()));
                 }
-                var x = env.get(v);
-                if (x == null || range.equals(Interval.TOP)) continue;
-                if (range.lo() != null) constraints.add(z.mkGe(x, z.mkInt(range.lo().toString())));
-                if (range.hi() != null) constraints.add(z.mkLe(x, z.mkInt(range.hi().toString())));
+                if (!env.containsKey(v) || range.equals(Interval.TOP)) continue;
                 if (!v.isConst() && !v.getName().startsWith("%")) ranges.add(v.getName() + "=" + range);
             }
             report.add("  exit [" + target.getIndex() + "] intervals: " + ranges);
-            enqueue(target, new State(env, smt.and(constraints)));
+            var exit = new State(env, frame);
+            enqueue(target, exit.branch(z, bounds(exit, states.get(target))));
         }
     }
 
@@ -276,27 +325,45 @@ final class SymbolicPaths {
             var terms = new ArrayList<BoolExpr>();
             terms.add(entry.guard());
             header.values().forEach((v, value) -> {
-                if (!omit.contains(v) && !value.equals(entry.get(v))) terms.add(z.mkEq(value, entry.get(v)));
+                // A variable absent on this incoming path is unconstrained.
+                var input = entry.values().get(v);
+                if (!omit.contains(v) && input != null && !value.equals(input)) terms.add(z.mkEq(value, input));
             });
             alternatives.add(smt.and(terms));
         }
         return smt.or(alternatives);
     }
 
-    private List<Stmt> iterationOrder(Stmt head, Set<Stmt> body) {
-        var pending = new HashMap<Stmt, Integer>();
+    // Kahn's algorithm on the graph without the external entries. If it
+    // stalls, follow remaining predecessors to a cycle and cut one vertex.
+    private List<Stmt> cutOrder(Set<Stmt> body, Set<Stmt> cuts) {
+        var pending = new TreeMap<Stmt, Integer>(Comparator.comparingInt(Stmt::getIndex));
+        var ready = new PriorityQueue<Stmt>(Comparator.comparingInt(Stmt::getIndex));
         for (Stmt s : body) {
-            int degree = (int) cfg.getPredsOf(s).stream().filter(body::contains).count();
+            if (cuts.contains(s)) continue;
+            int degree = (int) cfg.getPredsOf(s).stream()
+                    .filter(p -> body.contains(p) && !cuts.contains(p)).count();
             pending.put(s, degree);
+            if (degree == 0) ready.add(s);
         }
-        var ready = new PriorityQueue<>(Comparator.comparingInt(Stmt::getIndex));
-        ready.add(head);
         var order = new ArrayList<Stmt>();
-        while (!ready.isEmpty()) {
-            var s = ready.remove();
-            order.add(s);
-            for (Stmt t : cfg.getSuccsOf(s)) {
-                if (body.contains(t) && t != head && pending.merge(t, -1, Integer::sum) == 0) ready.add(t);
+        while (!pending.isEmpty()) {
+            Stmt s;
+            if (ready.isEmpty()) {
+                s = pending.firstKey();
+                var seen = new HashSet<Stmt>();
+                while (seen.add(s)) {
+                    s = cfg.getPredsOf(s).stream().filter(pending::containsKey)
+                            .min(Comparator.comparingInt(Stmt::getIndex)).orElseThrow();
+                }
+                cuts.add(s);
+            } else {
+                s = ready.remove();
+                order.add(s);
+            }
+            pending.remove(s);
+            for (var t : cfg.getSuccsOf(s)) {
+                if (pending.containsKey(t) && pending.merge(t, -1, Integer::sum) == 0) ready.add(t);
             }
         }
         return order;

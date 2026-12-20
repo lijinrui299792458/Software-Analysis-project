@@ -3,7 +3,7 @@ package pku.relational;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
-/** Per-loop budget for directed search only. Never interrupts a proof check. */
+/** Budget for a bounded search phase. Never interrupts a proof check. */
 final class SearchBudget {
     static final int MAX_VISITS = 12_000;
     private static final int MAX_QUERIES = 4_000;
@@ -36,8 +36,12 @@ final class SearchBudget {
     }
 
     void report(List<String> report) {
+        report(report, "local");
+    }
+
+    void report(List<String> report, String label) {
         if (visits != 0 || limit != null) {
-            report.add("  local: visits=" + visits + ", queries=" + (smt.queries - startQueries)
+            report.add("  " + label + ": visits=" + visits + ", queries=" + (smt.queries - startQueries)
                     + (limit == null ? "" : ", budget exhausted (" + limit + ")"));
         }
     }

@@ -279,16 +279,48 @@ class Cases {
         assert x < 11;
     }
     static void irreducible(boolean direct) {
-        int x = 4;
-        if (!direct) x = 0;
-        while (x < 4) x += 2;
+        int x = 6, y = 5;
+        if (!direct) { x = 0; y = 0; }
+        while (x < 4) { x++; y++; }
+        assert y == x;
         assert x >= 4;
         if (direct) assert x == 4;
         else assert x == 6;
     }
-    static void nested(int n) {
+    static void triple(int n) {
+        int x = 0, y = 0, z = 0;
+        while (x < n) {
+            x++;
+            while (y < x) {
+                y++;
+                while (z < y) z++;
+            }
+        }
+        assert x == z;
+    }
+    static void offsetNested(int n) {
+        int x = 0, y = 73;
+        while (x < n) {
+            x++;
+            while (y < x + 73) y++;
+        }
+        assert x + 73 == y;
+    }
+    static void cappedNested(int n) {
         int x = 0, y = 0;
-        while (x < n) { x++; while (y < x) y++; }
+        while (x < n) {
+            x++;
+            y++;
+            while (read() != 0) {
+                if (y - x < 5) y++;
+            }
+        }
+        assert y - x <= 5;
+        assert y - x < 5;
+    }
+    static void overshoot(int n) {
+        int x = 0, y = 0;
+        while (x < n) { x++; while (y < x) y += 2; }
         assert x == y;
     }
 }
@@ -298,17 +330,36 @@ class Cases {
     report = analyze(source, "--method", "branches")
     assert results(report) == ["PROVED", "UNKNOWN", "UNKNOWN"], report
     report = analyze("Nested")
-    assert "interval fallback: nested cycle" in report and "assert: inductive=" in report, report
+    assert "cutpoint bounds" in report and "assert: inductive=" in report, report
     assert results(report) == ["PROVED", "PROVED", "PROVED", "UNKNOWN"], report
+    for domain in ("guided", "assert", "synth", "unit", "octagon", "interval"):
+        report = analyze("NestedSync", "--domain", domain)
+        assert "interval fallback" not in report and "cutpoint bounds" in report, report
+        if domain == "interval":
+            assert results(report) == ["UNKNOWN"] and "template round" not in report, report
+        else:
+            assert results(report) == ["PROVED"], report
+            assert "in [0, 0]" in report and "in [0, 1]" in report, report
+    assert results(analyze("NestedSync", "--rounds", "0")) == ["UNKNOWN"]
+    report = analyze(source, "--method", "offsetNested", "--domain", "unit")
+    assert "in [-73, -73]" in report and "in [-73, -72]" in report, report
+    assert results(report) == ["PROVED"], report
+    report = analyze(source, "--method", "cappedNested", "--domain", "unit")
+    assert results(report) == ["PROVED", "UNKNOWN"], report
+    assert results(analyze("NestedRefine", "--rounds", "1")) == ["UNKNOWN"]
+    report = analyze("NestedRefine", "--rounds", "2")
+    assert "template round 2" in report and results(report) == ["PROVED"], report
+    report = analyze(source, "--method", "triple")
+    assert report.count("template intervals:") >= 3 and results(report) == ["PROVED"], report
     for method, reason, expected in (
-        ("nested", "nested cycle", ["UNKNOWN"]),
-        ("bypass", "interval fallback: nested cycle", ["PROVED", "UNKNOWN", "UNKNOWN"]),
-        ("breaks", "nested cycle", ["PROVED", "UNKNOWN", "PROVED", "UNKNOWN"]),
+        ("overshoot", "template round", ["UNKNOWN"]),
+        ("bypass", "interval fallback: Unsupported IR", ["PROVED", "UNKNOWN", "UNKNOWN"]),
+        ("breaks", "template round", ["PROVED", "UNKNOWN", "PROVED", "UNKNOWN"]),
         ("maxSwitch", "Entry:", ["UNKNOWN", "PROVED"]),
         ("switches", "Loop L", ["PROVED", "UNKNOWN"]),
         ("caught", "exception handlers", ["PROVED", "UNKNOWN", "UNKNOWN"]),
         ("dynamic", "whole method", ["PROVED", "UNKNOWN"]),
-        ("forget", "whole method", ["UNKNOWN"]),
+        ("forget", "interval fallback: Unsupported IR", ["UNKNOWN"]),
         ("explosion", "path limit", ["PROVED", "UNKNOWN"]),
     ):
         report = analyze(source, "--method", method)
@@ -324,8 +375,8 @@ class Cases {
                           "-cp", os.pathsep.join([str(jar), work]), "pku.relational.Irreducible", classes],
                          cwd=work, text=True, capture_output=True)
     assert run.returncode == 0, (run.stdout, run.stderr)
-    assert "multiple entries (2)" in run.stdout, run.stdout
-    assert results(run.stdout) == ["PROVED", "UNKNOWN", "UNKNOWN"], run.stdout
+    assert "entries=2" in run.stdout and "in [-1, -1]" in run.stdout, run.stdout
+    assert results(run.stdout) == ["PROVED", "PROVED", "UNKNOWN", "UNKNOWN"], run.stdout
 
     fixed = analyze("Window", "--domain", "octagon")
     assert "sent >= ack" in fixed and "round 1" not in fixed, fixed

@@ -107,6 +107,17 @@ record Template(List<Var> vars, int[] coefficients) {
         return sum;
     }
 
+    String expression() {
+        var text = new StringBuilder();
+        for (int i = 0; i < vars.size(); i++) {
+            int c = coefficients[i];
+            if (i > 0) text.append(c < 0 ? " - " : " + ");
+            if (Math.abs(c) != 1) text.append(Math.abs(c)).append('*');
+            text.append(vars.get(i).getName());
+        }
+        return text.toString();
+    }
+
     String display(String op, BigInteger bound) {
         var left = new StringJoiner(" + ");
         var right = new StringJoiner(" + ");

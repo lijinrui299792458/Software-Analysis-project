@@ -8,7 +8,8 @@ import pascal.taie.ir.stmt.If;
 import java.util.ArrayList;
 
 /** javac normally emits reducible loops. Redirect the direct branch in
- * Cases.irreducible to the first body instruction, bypassing the test.
+ * Cases.irreducible past the loop test and x++.
+ * The header needs y=x, the second entry needs y=x-1.
  * The two entries can now exit with x=4 and x=6, respectively. */
 public class Irreducible {
     public static void main(String[] args) {
@@ -16,7 +17,7 @@ public class Irreducible {
         var ir = World.get().getClassHierarchy().getClass("Cases")
                 .getDeclaredMethod("irreducible").getIR();
         var branches = ir.getStmts().stream().filter(If.class::isInstance).map(If.class::cast).toList();
-        branches.get(0).setTarget(ir.getStmt(branches.get(1).getIndex() + 1));
+        branches.get(0).setTarget(ir.getStmt(branches.get(1).getIndex() + 2));
 
         System.loadLibrary("z3");
         try (var context = new Context()) {

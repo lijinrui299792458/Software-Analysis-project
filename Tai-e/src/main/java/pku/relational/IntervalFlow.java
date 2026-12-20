@@ -81,7 +81,7 @@ final class IntervalFlow {
 
     private final IR ir;
     private final Set<Stmt> region;
-    private final NavigableSet<BigInteger> thresholds = new TreeSet<>();
+    private final NavigableSet<BigInteger> thresholds;
     private final Map<Stmt, Env> inputs = new HashMap<>();
     private final Queue<Stmt> work = new ArrayDeque<>();
     private final Set<Stmt> pending = new HashSet<>();
@@ -90,6 +90,11 @@ final class IntervalFlow {
     IntervalFlow(IR ir, Set<Stmt> region) {
         this.ir = ir;
         this.region = region;
+        this.thresholds = thresholds(ir);
+    }
+
+    static NavigableSet<BigInteger> thresholds(IR ir) {
+        var thresholds = new TreeSet<BigInteger>();
         thresholds.add(ZERO);
         thresholds.add(ONE);
         for (Stmt s : ir) {
@@ -100,6 +105,7 @@ final class IntervalFlow {
                 thresholds.add(k.add(ONE));
             }
         }
+        return thresholds;
     }
 
     void seed(Stmt target, Env entry) {
@@ -113,7 +119,7 @@ final class IntervalFlow {
             step(s, inputs.get(s));
             steps++;
         }
-        report.add("  interval fallback: " + reason + ", statements=" + region.size() + ", steps=" + steps);
+        report.add("  " + reason + ", statements=" + region.size() + ", steps=" + steps);
         return inputs;
     }
 

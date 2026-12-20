@@ -114,8 +114,12 @@ final class AssertionGoals {
     }
 
     BoolExpr post(BoolExpr predicate, State path) {
+        return (BoolExpr) after(predicate, path);
+    }
+
+    <S extends Sort> Expr<S> after(Expr<S> expression, State path) {
         var updates = vars.stream().map(path::get).toArray(Expr<?>[]::new);
-        return (BoolExpr) predicate.substitute(symbols, updates);
+        return expression.substitute(symbols, updates);
     }
 
     String display(Expr<?> expr) {
