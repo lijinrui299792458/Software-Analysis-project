@@ -9,6 +9,9 @@ import java.util.*;
 /** Infer fixed bounds, then search for inductive affine predicates. */
 final class Invariants {
     private static final int CONSTANT_LIMIT = 32;
+    private static final int GLOBAL_LIMIT = 8;
+    private static final int LOCAL_TRIPLES = 5;
+    private static final int GUARD_PASSES = 3;
 
     private final Smt smt;
     private final Context z;
@@ -42,7 +45,7 @@ final class Invariants {
     }
 
     // +1 denotes template >= bound, -1 denotes <=, and 0 denotes equality.
-    private record Fact(Template template, int direction, BigInteger bound) {
+    record Fact(Template template, int direction, BigInteger bound) {
         BoolExpr condition(Context z, State state) {
             var x = template.apply(z, state);
             var n = z.mkInt(bound.toString());
@@ -76,15 +79,19 @@ final class Invariants {
         return result;
     }
 
+    private record Failure(BoolExpr goal, State path, Map<Var, BigInteger> point) {}
+
+    private record GoalCheck(List<BoolExpr> learned, Failure failure) {}
+
     // Drop non-initial candidates, then eliminate non-inductive conjuncts to a
     // fixed point. Removing one assumption can invalidate an earlier proof.
-    private Map<Var, BigInteger> tryGoals(AssertionGoals goals) {
+    private GoalCheck checkGoals(AssertionGoals goals, Set<BoolExpr> candidates) {
         var base = invariant();
         var pending = new ArrayList<BoolExpr>();
-        for (var g : goals.candidates()) {
+        for (var g : candidates) {
             if (!smt.impossible(base, z.mkNot(g)) && smt.impossible(initial, z.mkNot(g))) pending.add(g);
         }
-        Map<Var, BigInteger> witness = null;
+        Failure failure = null;
         boolean changed;
         do {
             changed = false;
@@ -94,17 +101,53 @@ final class Invariants {
                 for (var p : back) {
                     var status = smt.check(prior, p.guard(), z.mkNot(goals.post(g, p)));
                     if (status == Status.UNSATISFIABLE) continue;
-                    if (status == Status.SATISFIABLE && witness == null) witness = point(smt.model(), head);
+                    if (status == Status.SATISFIABLE && failure == null) {
+                        failure = new Failure(g, p, point(smt.model(), head));
+                    }
                     it.remove();
                     changed = true;
                     break;
                 }
             }
         } while (changed && !pending.isEmpty());
+        var learned = new ArrayList<BoolExpr>();
         for (var g : pending) {
-            if (!smt.impossible(invariant(), z.mkNot(g))) provedGoals.add(g);
+            if (!smt.impossible(base, z.mkNot(g))) {
+                learned.add(g);
+                base = z.mkAnd(base, g);
+            }
         }
-        return witness;
+        return new GoalCheck(learned, failure);
+    }
+
+    private Failure tryGoals(AssertionGoals goals) {
+        var check = checkGoals(goals, goals.candidates());
+        provedGoals.addAll(check.learned);
+        return check.failure;
+    }
+
+    // Guard atoms are speculative. A failed attempt may produce a witness for
+    // a different predicate. Keep the original candidates and witness intact.
+    private boolean tryGuards(AssertionGoals goals, Failure failure) {
+        var candidates = new LinkedHashSet<>(goals.candidates());
+        for (int i = 0; i < GUARD_PASSES && failure != null; i++) {
+            int size = candidates.size();
+            goals.addGuardCandidates(candidates, failure.path.guard());
+            if (candidates.size() == size) break;
+            var check = checkGoals(goals, candidates);
+            var strengthened = z.mkAnd(invariant(), smt.and(check.learned));
+            if (goals.covered(smt, strengthened)) {
+                provedGoals.addAll(check.learned);
+                report.add("  guard: inductive=" + check.learned.stream().map(goals::display).toList()
+                        + ", exits=covered");
+                return true;
+            }
+            failure = check.failure;
+        }
+        if (candidates.size() > goals.candidates().size()) {
+            report.add("  guard: exits=unresolved, retaining original goal");
+        }
+        return false;
     }
 
     private boolean covered(AssertionGoals goals) {
@@ -118,28 +161,27 @@ final class Invariants {
         boolean octagon = domain == Domain.OCTAGON;
         fixedBounds(octagon);
         report.add((octagon ? "  octagon: " : "  intervals: ") + facts);
-        Map<Var, BigInteger> witness = null;
+        Failure failure = null;
         if (goals != null) {
             report.add("  assert candidates: " + goals.candidates().stream().map(goals::display).toList());
-            witness = tryGoals(goals);
+            failure = tryGoals(goals);
             if (covered(goals) || domain == Domain.ASSERT) return invariant();
         }
         if (octagon || domain == Domain.INTERVAL || rounds == 0 || vars.isEmpty()) return invariant();
-        if (vars.size() > 8) {
-            report.add("  synthesis skipped: more than 8 loop variables");
+        if (goals != null) {
+            if (tryGuards(goals, failure)) return invariant();
+            var local = new LocalSearch(goals);
+            boolean solved = local.run(failure, rounds);
+            local.budget.report(report);
+            if (solved) return invariant();
+        }
+        if (vars.size() > GLOBAL_LIMIT) {
+            report.add("  global enumeration skipped: " + vars.size() + " loop variables (limit " + GLOBAL_LIMIT + ")");
             return invariant();
         }
         var grammar = new ArrayList<>(unary);
         grammar.addAll(domain == Domain.UNIT ? Template.octagonalPairs(vars) : Template.grammar(vars));
         for (int round = 1; round <= rounds; round++) {
-            if (witness != null) {
-                var blocking = new Search(invariant(), back);
-                if (blocking.block(grammar, witness)) {
-                    report.add("  helper: " + facts.get(facts.size() - 1) + " excludes " + witness);
-                    tryGoals(goals);
-                    if (covered(goals)) break;
-                }
-            }
             var before = invariant();
             var paths = back.stream().filter(p -> !smt.impossible(before, p.guard())).toList();
             var search = new Search(before, paths);
@@ -154,11 +196,102 @@ final class Invariants {
                     + ", counterexamples=" + search.counterexamples + ", new=" + facts.subList(start, facts.size()));
             if (facts.size() == start) break;
             if (goals != null) {
-                witness = tryGoals(goals);
+                tryGoals(goals);
                 if (covered(goals)) break;
             }
         }
         return invariant();
+    }
+
+    /** A failed assertion suggests both the variables and a state to exclude. */
+    private final class LocalSearch {
+        private final AssertionGoals goals;
+        private final SearchBudget budget = new SearchBudget(smt);
+        private final Map<List<Var>, List<Template>> grammars = new HashMap<>();
+        private Map<Var, BigInteger> delta;
+
+        LocalSearch(AssertionGoals goals) {
+            this.goals = goals;
+        }
+
+        boolean run(Failure failure, int rounds) {
+            if (failure == null) return false;
+            List<Var> active = List.of();
+            while (failure != null && !budget.exhausted()) {
+                active = goals.dependencies(List.of(failure.goal, failure.path.guard(),
+                        goals.post(failure.goal, failure.path)));
+                if (active.isEmpty()) return false;
+                var search = new Search(invariant(), back, budget);
+                if (!search.block(grammars.computeIfAbsent(active, this::grammar), failure.point)) break;
+                report.add("  helper: " + facts.get(facts.size() - 1) + " excludes " + failure.point);
+                failure = tryGoals(goals);
+                if (covered(goals)) return true;
+            }
+            if (failure == null || budget.exhausted()) return false;
+            var guard = goals.dependencies(List.of(failure.path.guard()));
+            return expand(guard.isEmpty() ? active : guard, rounds);
+        }
+
+        private List<Template> grammar(List<Var> active) {
+            var result = new ArrayList<Template>();
+            for (var v : active) result.add(new Template(List.of(v), new int[]{1}));
+            if (active.size() <= LOCAL_TRIPLES) {
+                result.addAll(Template.grammar(active));
+            } else {
+                if (delta == null) delta = entryDelta();
+                result.addAll(Template.localPairs(active, delta));
+            }
+            return result;
+        }
+
+        private Map<Var, BigInteger> entryDelta() {
+            for (var p : back) {
+                if (smt.check(initial, p.guard()) == Status.SATISFIABLE) {
+                    var model = smt.model();
+                    var before = point(model, head);
+                    var after = point(model, p);
+                    after.replaceAll((v, n) -> n.subtract(before.get(v)));
+                    return after;
+                }
+            }
+            return Map.of();
+        }
+
+        // A separator may itself need an invariant on the previous values
+        // of other variables (e.g. a' = c, b' = d requires c == d).
+        private boolean expand(List<Var> seed, int rounds) {
+            if (seed.size() > LOCAL_TRIPLES) return false;
+            var active = new ArrayList<>(seed);
+            for (int i = 0; i < active.size(); i++) {
+                var v = active.get(i);
+                var deps = goals.dependencies(back.stream().map(p -> p.get(v)).toList());
+                for (var dep : deps) {
+                    if (!active.contains(dep)) active.add(dep);
+                    if (active.size() > LOCAL_TRIPLES) return false;
+                }
+            }
+            // If this is the full loop, the ordinary global pass already
+            // covers it. Otherwise try cheap equalities before inequalities.
+            if (active.size() == vars.size()) return false;
+            var pairs = Template.octagonalPairs(active);
+            if (refineSlice(pairs, rounds, true)) return true;
+            if (budget.exhausted()) return false;
+            return refineSlice(grammars.computeIfAbsent(active, this::grammar), rounds, false);
+        }
+
+        private boolean refineSlice(List<Template> grammar, int rounds, boolean equalitiesOnly) {
+            for (int i = 0; i < rounds && !budget.exhausted(); i++) {
+                int start = facts.size();
+                var search = new Search(invariant(), back, budget);
+                if (equalitiesOnly) search.equalities(grammar);
+                else search.run(grammar);
+                if (facts.size() == start) break;
+                report.add("  dependencies: new=" + facts.subList(start, facts.size()));
+                tryGoals(goals);
+                if (covered(goals)) return true;
+            }
+            return false;
+        }
     }
 
     // Interval and octagonal templates share the same widening/narrowing.
@@ -216,6 +349,7 @@ final class Invariants {
         }
         return values;
     }
+
     /**
      * Each round has a fixed hypothesis (prior). The stronger conjunction
      * known is used only for redundancy checks. A model refutes P precisely
@@ -227,8 +361,15 @@ final class Invariants {
         private final List<Transition> samples = new ArrayList<>();
         private int counterexamples;
         private BoolExpr known;
+        private KnownBounds cache;
+        private final SearchBudget budget;
 
         Search(BoolExpr prior, List<State> paths) {
+            this(prior, paths, null);
+        }
+
+        Search(BoolExpr prior, List<State> paths, SearchBudget budget) {
+            this.budget = budget;
             this.prior = prior;
             this.known = prior;
             this.paths = paths;
@@ -246,6 +387,7 @@ final class Invariants {
         boolean block(List<Template> grammar, Map<Var, BigInteger> witness) {
             int start = facts.size();
             for (var t : grammar) {
+                if (!budget.visit()) break;
                 var b = entryBounds.computeIfAbsent(t, Invariants.this::boundsAtEntry);
                 var value = t.evaluate(witness);
                 if (b.lower.isPresent() && b.lower.equals(b.upper) && !value.equals(b.lower.get())) {
@@ -266,17 +408,24 @@ final class Invariants {
             for (var path : paths) {
                 if (smt.check(prior, path.guard()) == Status.SATISFIABLE) sample(path);
             }
-            // Verify an equality as one predicate, so each side can rely on the other.
+            equalities(grammar);
+            cache = new KnownBounds(facts);
             for (var t : grammar) {
+                if (budget != null && !budget.visit()) return;
+                var bounds = entryBounds.get(t);
+                bounds.lower.ifPresent(n -> searchBounds(t, 1, n, null));
+                bounds.upper.ifPresent(n -> searchBounds(t, -1, n, null));
+            }
+        }
+
+        // Verify an equality as one predicate, so each side can rely on the other.
+        void equalities(List<Template> grammar) {
+            for (var t : grammar) {
+                if (budget != null && !budget.visit()) return;
                 var bounds = entryBounds.computeIfAbsent(t, Invariants.this::boundsAtEntry);
                 if (bounds.lower.isPresent() && bounds.lower.equals(bounds.upper)) {
                     tryEquality(t, bounds.lower.get());
                 }
-            }
-            for (var t : grammar) {
-                var bounds = entryBounds.get(t);
-                bounds.lower.ifPresent(n -> searchBounds(t, 1, n, null));
-                bounds.upper.ifPresent(n -> searchBounds(t, -1, n, null));
             }
         }
 
@@ -290,18 +439,22 @@ final class Invariants {
         private void searchBounds(Template t, int direction, BigInteger endpoint, BigInteger exclude) {
             // All candidates include every entry. Keep the exact endpoint even
             // outside the enumeration window. Try the strongest remaining first.
+            var floor = cache == null ? null : cache.minimum(t, direction);
+            if (floor != null && floor.compareTo(direction > 0 ? endpoint : endpoint.negate()) >= 0) return;
             var candidates = new TreeSet<BigInteger>();
             candidates.add(endpoint);
             for (int c = -CONSTANT_LIMIT; c <= CONSTANT_LIMIT; c++) {
                 var bound = BigInteger.valueOf(c);
                 boolean includesEntry = direction > 0 ? bound.compareTo(endpoint) <= 0
                         : bound.compareTo(endpoint) >= 0;
+                if (floor != null && floor.compareTo(direction > 0 ? bound : bound.negate()) >= 0) continue;
                 if (includesEntry && (exclude == null || direction * bound.compareTo(exclude) > 0)) {
                     candidates.add(bound);
                 }
             }
             int seen = 0;
             while (!candidates.isEmpty()) {
+                if (budget != null && budget.exhausted()) return;
                 // A single witnessed step can eliminate a whole interval of
                 // constants. Inductiveness itself need not be monotone in c.
                 while (seen < samples.size() && !candidates.isEmpty()) {
@@ -333,6 +486,7 @@ final class Invariants {
                 if (status != Status.UNSATISFIABLE) return false;
             }
             facts.add(fact);
+            if (cache != null) cache.remember(fact);
             known = z.mkAnd(known, condition);
             return true;
         }

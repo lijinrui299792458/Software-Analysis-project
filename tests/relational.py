@@ -51,12 +51,24 @@ with tempfile.TemporaryDirectory(prefix="relational test ") as work:
     assert "exits=covered" in fast and "round 1" not in fast and results(fast) == ["PROVED"], fast
     assert results(analyze("Refine", "--domain", "assert")) == ["UNKNOWN"]
     guided = analyze("Refine")
-    assert "exits=unresolved" in guided and "helper:" in guided and results(guided) == ["PROVED"], guided
+    assert "exits=unresolved" in guided and "guard: inductive=" in guided, guided
+    assert "round 1" not in guided and results(guided) == ["PROVED"], guided
     assert results(analyze("Refine", "--forget-guards")) == ["UNKNOWN"]
     for domain in ("assert", "synth", "guided"):
         report = analyze("BatchIndex", "--domain", domain)
         assert results(report) == (["PROVED"] if domain == "guided" else ["UNKNOWN"]), report
+    # Speculative guard candidates must not replace the original witness.
+    assert "retaining original goal" in report and report.count("helper:") >= 2, report
+    assert "round 1" not in report, report
     assert results(analyze("BatchIndex", "--forget-guards")) == ["UNKNOWN"]
+
+    report = analyze("ReplicaAudit")
+    assert "primary == replica" in report and "savedPrimary == savedReplica" in report, report
+    assert "dependencies: new=" in report and results(report) == ["PROVED", "PROVED"], report
+    for domain in ("synth", "unit"):
+        report = analyze("ReplicaAudit", "--domain", domain)
+        assert "global enumeration skipped: 10" in report and results(report) == ["UNKNOWN", "UNKNOWN"], report
+    assert results(analyze("ReplicaAudit", "--rounds", "0")) == ["UNKNOWN", "UNKNOWN"]
 
     source = Path(work) / "Cases.java"
     source.write_text("""
@@ -138,6 +150,33 @@ class Cases {
         while (read() != 0) { int t = x; x = y; y = t - 1; }
         assert x >= 0 && y >= 0;
     }
+    static void wideGuard() {
+        int n=0, x=0, a=0, b=0, c=0, d=0, e=0, f=0, g=0;
+        while (read() != 0) {
+            n++; a++; b++; c++; d++; e++; f++; g++;
+            if (a+b+c+d+e+f+g != 7*n) x=0;
+            else x+=8;
+        }
+        assert x == 8*n;
+    }
+    static void wideRatio() {
+        int n=0, bytes=0, x=0, a=0, b=0, c=0, d=0, e=0, f=0;
+        while (read() != 0) {
+            n++; bytes+=2; a++; b++; c++; d++; e++; f++;
+            if (n>=4 && bytes<n+4 && a+b+c+d+e+f>=0) x=0;
+            else x+=8;
+        }
+        assert x == 8*n;
+    }
+    static void badWide() {
+        int n=0, x=0, a=0, b=0, c=0, d=0, e=0, f=0, g=0;
+        while (read() != 0) {
+            n++; a++; b++; c++; d++; e++; f++; g++;
+            if (a+b+c+d+e+f+g <= 7*n) x=0;
+            else x+=8;
+        }
+        assert x == 8*n;
+    }
     static void nested(int n) {
         int x = 0, y = 0;
         while (x < n) { x++; while (y < x) y++; }
@@ -169,5 +208,11 @@ class Cases {
     for method in ("badQueue", "zeroTrip", "mutual"):
         report = analyze(source, "--method", method)
         assert results(report) == ["UNKNOWN"], report
+    report = analyze(source, "--method", "wideGuard")
+    assert "guard: inductive=" in report and results(report) == ["PROVED"], report
+    report = analyze(source, "--method", "wideRatio")
+    assert "local: visits=" in report and results(report) == ["PROVED"], report
+    report = analyze(source, "--method", "badWide")
+    assert "global enumeration skipped: 9" in report and results(report) == ["UNKNOWN"], report
     assert "fixed domains" in analyze("Count", "--domain", "interval", "--rounds", "2", success=False)
     print("Relational tests passed")

@@ -27,6 +27,33 @@ record Template(List<Var> vars, int[] coefficients) {
         return pairs;
     }
 
+    // On wide slices avoid constructing all coefficients for every pair.
+    // A single feasible entry step suggests ratios, never proves them.
+    static List<Template> localPairs(List<Var> variables, Map<Var, BigInteger> delta) {
+        var result = new ArrayList<Template>();
+        for (int i = 0; i < variables.size(); i++) {
+            for (int j = i + 1; j < variables.size(); j++) {
+                if (result.size() >= SearchBudget.MAX_VISITS) return result;
+                var x = variables.get(i);
+                var y = variables.get(j);
+                var pair = List.of(x, y);
+                result.add(new Template(pair, new int[]{1, -1}));
+                result.add(new Template(pair, new int[]{1, 1}));
+                if (delta.isEmpty()) continue;
+                var dx = delta.get(x);
+                var dy = delta.get(y);
+                if (dx.signum() == 0 || dy.signum() == 0 || dx.abs().equals(dy.abs())) continue;
+                var divisor = dx.gcd(dy).multiply(BigInteger.valueOf(dy.signum()));
+                var a = dy.divide(divisor);
+                var b = dx.divide(divisor).negate();
+                if (a.compareTo(BigInteger.valueOf(5)) <= 0 && b.abs().compareTo(BigInteger.valueOf(5)) <= 0) {
+                    result.add(new Template(pair, new int[]{a.intValueExact(), b.intValueExact()}));
+                }
+            }
+        }
+        return result;
+    }
+
     static List<Template> grammar(List<Var> variables) {
         var result = new ArrayList<Template>();
         for (int i = 0; i < variables.size(); i++) {
