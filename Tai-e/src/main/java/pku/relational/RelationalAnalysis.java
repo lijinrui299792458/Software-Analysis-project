@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Locale;
 import java.util.Set;
 
 /** Intraprocedural verification over mathematical integers. */
@@ -33,6 +34,7 @@ public final class RelationalAnalysis extends ProgramAnalysis<Void> {
         if (entry.getParamTypes().stream().anyMatch(t -> !Set.of("int", "boolean").contains(t.getName()))) {
             throw new IllegalArgumentException("Expected int or boolean parameters: " + entry);
         }
+        var domain = Domain.valueOf(getOptions().getString("domain").toUpperCase(Locale.ROOT));
         var ir = entry.getIR();
         if (!ir.getExceptionEntries().isEmpty()) {
             throw new IllegalArgumentException("Exception handlers are unsupported");
@@ -43,7 +45,7 @@ public final class RelationalAnalysis extends ProgramAnalysis<Void> {
         // Load the dependency of libz3java from the same directory as JavaSMT.
         System.loadLibrary("z3");
         try (var context = new Context()) {
-            new SymbolicPaths(ir, new Smt(context), report).analyze(getOptions().getInt("rounds"));
+            new SymbolicPaths(ir, new Smt(context), report).analyze(domain, getOptions().getInt("rounds"));
             Files.write(world.getOptions().getOutputFile().toPath(), report);
         } catch (IOException e) {
             throw new UncheckedIOException(e);

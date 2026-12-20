@@ -2,13 +2,46 @@
 
 在 `sa-proj` 目录运行 `make build`。分析器沿用 Tai-e 的 Java 前端和项目已有的 Z3 依赖。新增模块直接调用 Z3 Java API，以便使用整数优化和模型求值。无需另装 Python 求解器。
 
-## 复现实验
+## 实验一　把非负性和单调性分开
+
+[Window](../examples/relational/Window.java) 记录已发送和已确认的消息数，令 `d = sent - ack`。空窗口可以发送，满窗口可以确认，因此 `d` 既会增加也会减少。验证目标是每次回到循环头时 `d` 和 `3 - d` 都非负。
+
+```bash
+./analyze relational examples/relational/Window.java --domain interval
+./analyze relational examples/relational/Window.java --domain octagon
+./analyze relational examples/relational/Window.java --domain unit --rounds 1
+./analyze relational examples/relational/Window.java --rounds 1
+```
+
+| 模式 | 关键事实 | 断言 |
+| --- | --- | --- |
+| interval | `sent >= 0`、`ack >= 0` | UNKNOWN |
+| octagon | 还得到 `sent >= ack`，未恢复差值的上界 | UNKNOWN |
+| unit、synth | `sent >= ack`、`sent <= ack + 3` | PROVED |
+
+固定八边形分析和 unit 都能写出目标关系。区别在于寻找边界的方法。首次发送就能违反初始上界 0，扩大时会删去它。此后，如果允许循环头满足 `d = 100`，尝试发送会使窗口保持不变，一步后继仍有 `d = 100`。这个推理适用于任意大的差值，一次收窄无法恢复上界。
+
+合成器尝试上界 3 时会在前态假设 `d <= 3`。对发送路径，`d < 3` 保证 `d + 1 <= 3`。确认路径使差值减小，不操作的路径直接沿用前态上界。下界 0 也可以独立归纳。如果将确认守卫误写为 `ack <= sent`，前态 `d = 0` 就能走到 `d' = -1`，下界验证会失败。
+
+## 实验二　从初值以外找常数
+
+```bash
+./analyze relational examples/relational/Retries.java --rounds 0
+./analyze relational examples/relational/Retries.java --rounds 1
+```
+
+[Retries](../examples/relational/Retries.java) 从 0 开始，每步可能清零、递增或保持。区间只得到 `retries >= 0`。尝试上界 0、1、2 时，各有一个从上界递增到上界加 1 的反例。上界 3 可以保持，第一轮出现 `new=[retries <= 3]`，断言从 UNKNOWN 变为 PROVED。反例计数可能少于被排除的候选数，因为初始样本和其他查询的反例都可复用。
+
+把限制从 3 改为 33 时，本例会得到 UNKNOWN。枚举只覆盖 `[-32, 32]` 和对应的精确入口端点。反过来，若 `x = 0, y = 101` 并始终同步执行 `x++, y += 2`，入口就能直接提供 `y - 2*x == 101`。两个边界情况都在[回归测试](../tests/relational.py)中检查。
+
+## 实验三　扩大模板范围和增加轮数
 
 ```bash
 ./analyze relational examples/relational/Growth.java --rounds 0
 ./analyze relational examples/relational/Growth.java
 ./analyze relational examples/relational/Count.java
 ./analyze relational examples/relational/Inputs.java
+./analyze relational examples/relational/Refine.java --rounds 1
 ./analyze relational examples/relational/Refine.java --rounds 2
 ./analyze relational examples/relational/Negative.java
 ```
@@ -29,9 +62,9 @@
 
 1. [SymbolicPaths](../Tai-e/src/main/java/pku/relational/SymbolicPaths.java) 从 Tai-e IR 构建控制流图，按强连通分量的拓扑顺序分析。把循环头作为切分点，先合并从外部到达的状态，再用新的循环头符号执行一次循环体。每条回边保存路径条件和更新表达式，出口单独保留。多轮精化复用同一组公式。
 2. [Invariants](../Tai-e/src/main/java/pku/relational/Invariants.java) 求每个循环变量在所有入口上的上下界。若某条可行回边会越过某个端点，就把这个端点放宽到无穷，迭代至稳定。再用入口与一步后继的并集做一次收窄。例如 `while (x < 10) x++` 可以恢复上界 10。
-3. [Template](../Tai-e/src/main/java/pku/relational/Template.java) 生成二或三变量线性表达式。系数取非零整数，绝对值至多 5，三变量的绝对值之和至多 7。首项为正，系数最大公约数为 1。常数项由入口处求出的边界表示。
-4. 在有限语法上做反例引导合成（CEGIS）。从可行路径的模型取得变化量样本，先检查守恒，再检查单调方向。样本只用于淘汰候选。对留下的表达式 `f`，逐条询问是否存在满足当前不变量和路径约束、却违反变化规律的状态。例如，验证单调不减时查询 `A(X) ∧ T(X,X') ∧ f(X') < f(X)`。可满足时加入新样本，结果未知时跳过，全部不可满足才接受。
-5. 若入口有 `f >= l` 且每一步都单调不减，则每次到达循环头都有 `f >= l`。单调不增对应上界，守恒可保留两端。对每轮新关系做蕴含检查，剔除冗余。下一轮以加强后的循环头条件重新检查路径和候选。最后独立复查整个合取式的初始性和归纳性。复查未通过时丢弃推导的边界。
+3. [Template](../Tai-e/src/main/java/pku/relational/Template.java) 与 Invariants 枚举一至三变量线性表达式。每个非零整数系数绝对值至多 5，三变量的绝对值之和至多 7。首项为正，系数最大公约数为 1。对所有首次入口求界，优先验证入口固定的等式，然后按从强到弱的顺序尝试能包含全部入口的上下界。
+4. 对候选 `P`，检查 `A(X) ∧ P(X) ∧ T(X,X') ∧ ¬P(X')`。其中 `A` 是轮初已知条件，`T` 是一条带守卫的更新。每对模型中的前后状态都能筛掉一批候选。仅当全部回边的查询都不可满足时才接受。系数由程序枚举，求解器验证已选定的候选。
+5. 去除冗余后，新事实加入下一轮的 `A`，前一轮的样本清空。没有新增事实或达到轮数上限时停止。最后独立复查整个合取式的初始性和归纳性。复查未通过时丢弃推导的边界。
 6. 将最终循环头条件与出口路径合取后继续分析。断言通过检查 javac 生成的 `AssertionError` 失败块来验证，分析过程无需运行目标程序。
 
 ## 语义和限制
@@ -41,5 +74,7 @@
 - 对普通静态调用不进入被调方法，每次返回新的任意整数或布尔值。约定调用正常返回且不修改调用者局部状态。`import static benchmark.internal.Benchmark.assume;` 引入专用标记，`assume(condition)` 只保留条件成立的路径。该约定仅用于关系分析。
 - 不处理嵌套循环、数组、对象、一般字段访问、异常处理、除法、取模及变量之间的乘法。遇到不支持的可达 IR 会报错。该模式不证明终止性。
 - 每个位置最多保存 1024 条路径，超出则中止。循环变量超过 8 个时只保留区间分析。单次 SMT 查询超时设为 2 秒，未知结果不能用于证明。大程序仍可能因路径数量或模板数量而变慢。
+
+更多例子见[能力边界](../README.md#能力边界)，包括超出系数范围的关系、奇偶性和依赖分支的增长率。
 
 运行 `make check` 可执行原有 CLI 冒烟测试和[关系分析回归测试](../tests/relational.py)。已构建时可单独运行 `python3 tests/relational.py`。

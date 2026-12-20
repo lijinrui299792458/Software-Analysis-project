@@ -187,3 +187,4 @@
   options:
     method: ""
     rounds: 3
+    domain: synth

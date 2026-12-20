@@ -38,7 +38,7 @@ final class SymbolicPaths {
         return ir.getStmt(stmt.getIndex() + 1);
     }
 
-    void analyze(int rounds) {
+    void analyze(Domain domain, int rounds) {
         var start = new State(new HashMap<>(), z.mkTrue());
         for (Var param : ir.getParams()) start = fresh(start, param, param.getType().getName());
         enqueue(ir.getStmt(0), start);
@@ -50,7 +50,7 @@ final class SymbolicPaths {
             if (component.size() == 1 && !cfg.hasEdge(first, first)) {
                 for (var state : take(first)) step(first, state);
             } else {
-                loop(new HashSet<>(component), rounds);
+                loop(new HashSet<>(component), domain, rounds);
             }
         }
         if (!incoming.isEmpty()) throw new IllegalStateException("Unprocessed control-flow edges");
@@ -75,7 +75,7 @@ final class SymbolicPaths {
         states.add(state);
     }
 
-    private void loop(Set<Stmt> body, int rounds) {
+    private void loop(Set<Stmt> body, Domain domain, int rounds) {
         var heads = body.stream().filter(s -> s == ir.getStmt(0)
                 || cfg.getPredsOf(s).stream().anyMatch(p -> !body.contains(p))).toList();
         if (heads.size() != 1) throw new IllegalArgumentException("Expected a single loop entry");
@@ -112,7 +112,7 @@ final class SymbolicPaths {
         var exits = incoming;
         incoming = outer;
         report.add("Loop L" + head.getLineNumber() + " [" + head.getIndex() + "]");
-        var invariant = new Invariants(smt, vars, header, initial, frame, back, report).infer(rounds);
+        var invariant = new Invariants(smt, vars, header, initial, frame, back, report).infer(domain, rounds);
         for (var exit : exits.entrySet()) {
             for (var state : exit.getValue()) branch(exit.getKey(), state, invariant);
         }

@@ -10,6 +10,8 @@ import java.util.Optional;
 final class Smt {
     final Context z;
     private final Solver solver;
+    int queries;
+    int unknowns;
     private final Params limits;
 
     Smt(Context z) {
@@ -29,7 +31,13 @@ final class Smt {
     }
 
     Status check(BoolExpr... conditions) {
-        return solver.check(conditions);
+        return count(solver.check(conditions));
+    }
+
+    private Status count(Status status) {
+        queries++;
+        if (status == Status.UNKNOWN) unknowns++;
+        return status;
     }
 
     boolean impossible(BoolExpr... conditions) {
@@ -48,7 +56,7 @@ final class Smt {
         opt.setParameters(limits);
         opt.Add(initial);
         var objective = opt.MkMinimize(term);
-        if (opt.Check() == Status.SATISFIABLE && objective.getLower() instanceof IntNum n
+        if (count(opt.Check()) == Status.SATISFIABLE && objective.getLower() instanceof IntNum n
                 && impossible(initial, z.mkLt(term, n))) {
             return Optional.of(n.getBigInteger());
         }

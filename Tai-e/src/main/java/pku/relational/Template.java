@@ -14,6 +14,19 @@ import java.util.StringJoiner;
 
 /** Primitive coefficient vectors with canonical sign. Both bounds are considered. */
 record Template(List<Var> vars, int[] coefficients) {
+    // Two-sided bounds cover all four sign combinations for each pair.
+    static List<Template> octagonalPairs(List<Var> variables) {
+        var pairs = new ArrayList<Template>();
+        for (int i = 0; i < variables.size(); i++) {
+            for (int j = i + 1; j < variables.size(); j++) {
+                var vars = List.of(variables.get(i), variables.get(j));
+                pairs.add(new Template(vars, new int[]{1, -1}));
+                pairs.add(new Template(vars, new int[]{1, 1}));
+            }
+        }
+        return pairs;
+    }
+
     static List<Template> grammar(List<Var> variables) {
         var result = new ArrayList<Template>();
         for (int i = 0; i < variables.size(); i++) {
@@ -51,6 +64,7 @@ record Template(List<Var> vars, int[] coefficients) {
     }
 
     Expr<IntSort> apply(Context z, State state) {
+        if (vars.size() == 1 && coefficients[0] == 1) return state.get(vars.get(0));
         Expr<IntSort> sum = z.mkInt(0);
         for (int i = 0; i < vars.size(); i++) {
             sum = z.mkAdd(sum, z.mkMul(z.mkInt(coefficients[i]), state.get(vars.get(i))));
@@ -58,12 +72,12 @@ record Template(List<Var> vars, int[] coefficients) {
         return sum;
     }
 
-    int sign(Map<Var, BigInteger> delta) {
+    BigInteger evaluate(Map<Var, BigInteger> point) {
         BigInteger sum = BigInteger.ZERO;
         for (int i = 0; i < vars.size(); i++) {
-            sum = sum.add(delta.get(vars.get(i)).multiply(BigInteger.valueOf(coefficients[i])));
+            sum = sum.add(point.get(vars.get(i)).multiply(BigInteger.valueOf(coefficients[i])));
         }
-        return sum.signum();
+        return sum;
     }
 
     String display(String op, BigInteger bound) {
@@ -74,8 +88,9 @@ record Template(List<Var> vars, int[] coefficients) {
             String factor = Math.abs(a) == 1 ? "" : Math.abs(a) + "*";
             (a > 0 ? left : right).add(factor + vars.get(i).getName());
         }
+        if (right.length() == 0) return left + " " + op + " " + bound;
         if (bound.signum() < 0) left.add(bound.negate().toString());
-        if (bound.signum() > 0 || right.length() == 0) right.add(bound.max(BigInteger.ZERO).toString());
+        if (bound.signum() > 0) right.add(bound.toString());
         return left + " " + op + " " + right;
     }
 }

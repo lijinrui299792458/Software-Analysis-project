@@ -6,24 +6,33 @@ import pascal.taie.ir.exp.Var;
 import java.math.BigInteger;
 import java.util.*;
 
-/** Widen single-variable intervals, then synthesize stable linear dimensions. */
+/** Infer fixed bounds, then search for inductive affine predicates. */
 final class Invariants {
+    private static final int CONSTANT_LIMIT = 32;
+
     private final Smt smt;
     private final Context z;
     private final List<Var> vars;
+    private final List<Template> unary;
     private final State head;
     private final BoolExpr initial;
     private final BoolExpr frame;
     private final List<State> back;
     private final List<String> report;
     private final List<Fact> facts = new ArrayList<>();
-    private final Map<Var, BigInteger> constants = new HashMap<>();
+    private final Map<Var, BigInteger> entryConstants = new HashMap<>();
+    private final Map<Template, Bounds> entryBounds = new HashMap<>();
+
+    private record Bounds(Optional<BigInteger> lower, Optional<BigInteger> upper) {}
+
+    private record Transition(Map<Var, BigInteger> before, Map<Var, BigInteger> after) {}
 
     Invariants(Smt smt, List<Var> vars, State head, BoolExpr initial,
                BoolExpr frame, List<State> back, List<String> report) {
         this.smt = smt;
         this.z = smt.z;
         this.vars = vars;
+        this.unary = vars.stream().map(v -> new Template(List.of(v), new int[]{1})).toList();
         this.head = head;
         this.initial = initial;
         this.frame = frame;
@@ -31,6 +40,7 @@ final class Invariants {
         this.report = report;
     }
 
+    // +1 denotes template >= bound, -1 denotes <=, and 0 denotes equality.
     private record Fact(Template template, int direction, BigInteger bound) {
         BoolExpr condition(Context z, State state) {
             var x = template.apply(z, state);
@@ -47,8 +57,8 @@ final class Invariants {
         return z.mkAnd(frame, smt.and(facts.stream().map(f -> f.condition(z, head)).toList()));
     }
 
-    BoolExpr infer(int rounds) {
-        var result = refine(rounds);
+    BoolExpr infer(Domain domain, int rounds) {
+        var result = refine(domain, rounds);
         // Recheck initiation and consecution of the final conjunction,
         // independently of how candidates were selected and simplified.
         boolean inductive = smt.impossible(initial, z.mkNot(result));
@@ -63,15 +73,17 @@ final class Invariants {
         return result;
     }
 
-    private BoolExpr refine(int rounds) {
-        intervals();
-        report.add("  intervals: " + facts);
-        if (rounds == 0 || vars.size() < 2) return invariant();
+    private BoolExpr refine(Domain domain, int rounds) {
+        boolean octagon = domain == Domain.OCTAGON;
+        fixedBounds(octagon);
+        report.add((octagon ? "  octagon: " : "  intervals: ") + facts);
+        if (octagon || domain == Domain.INTERVAL || rounds == 0 || vars.isEmpty()) return invariant();
         if (vars.size() > 8) {
             report.add("  synthesis skipped: more than 8 loop variables");
             return invariant();
         }
-        var grammar = Template.grammar(vars);
+        var grammar = new ArrayList<>(unary);
+        grammar.addAll(domain == Domain.UNIT ? Template.octagonalPairs(vars) : Template.grammar(vars));
         for (int round = 1; round <= rounds; round++) {
             var before = invariant();
             var paths = back.stream().filter(p -> !smt.impossible(before, p.guard())).toList();
@@ -90,14 +102,18 @@ final class Invariants {
         return invariant();
     }
 
-    // Start at the interval hull of all entries. Widen an escaping endpoint
-    // to infinity, repeating until the remaining conjunction is inductive.
-    private void intervals() {
-        for (var v : vars) {
-            var t = new Template(List.of(v), new int[]{1});
-            var lo = smt.minimum(initial, head.get(v));
-            var hi = smt.minimum(initial, z.mkUnaryMinus(head.get(v))).map(BigInteger::negate);
-            if (lo.isPresent() && lo.equals(hi)) constants.put(v, lo.get());
+    // Interval and octagonal templates share the same widening/narrowing.
+    // A single SMT formula represents the conjunction of all retained bounds.
+    private void fixedBounds(boolean octagon) {
+        var templates = new ArrayList<>(unary);
+        if (octagon) templates.addAll(Template.octagonalPairs(vars));
+        for (var t : templates) {
+            var bounds = entryBounds.computeIfAbsent(t, this::boundsAtEntry);
+            var lo = bounds.lower;
+            var hi = bounds.upper;
+            if (t.vars().size() == 1 && lo.isPresent() && lo.equals(hi)) {
+                entryConstants.put(t.vars().get(0), lo.get());
+            }
             lo.ifPresent(n -> facts.add(new Fact(t, 1, n)));
             hi.ifPresent(n -> facts.add(new Fact(t, -1, n)));
         }
@@ -111,40 +127,38 @@ final class Invariants {
         // One narrowing pass: the image of a post-fixpoint under a guarded
         // transition may still have a finite bound (e.g. while (x < 10) x++).
         var prior = invariant();
-        for (var v : vars) {
+        for (var t : templates) {
             var result = z.mkFreshConst("post", z.getIntSort());
             var images = new ArrayList<BoolExpr>();
-            images.add(z.mkAnd(initial, z.mkEq(result, head.get(v))));
-            for (var p : back) images.add(z.mkAnd(prior, p.guard(), z.mkEq(result, p.get(v))));
+            images.add(z.mkAnd(initial, z.mkEq(result, t.apply(z, head))));
+            for (var p : back) images.add(z.mkAnd(prior, p.guard(), z.mkEq(result, t.apply(z, p))));
             for (int sign : new int[]{1, -1}) {
-                if (facts.stream().anyMatch(f -> f.direction == sign && f.template.vars().contains(v))) continue;
-                var t = new Template(List.of(v), new int[]{1});
+                if (facts.stream().anyMatch(f -> f.direction == sign && f.template == t)) continue;
                 smt.minimum(smt.or(images), sign > 0 ? result : z.mkUnaryMinus(result))
                         .ifPresent(n -> facts.add(new Fact(t, sign, sign > 0 ? n : n.negate())));
             }
         }
     }
 
-    private Optional<BigInteger> endpoint(Template t, int direction) {
-        if (constants.keySet().containsAll(t.vars())) {
-            var value = BigInteger.ZERO;
-            for (int i = 0; i < t.vars().size(); i++) {
-                value = value.add(constants.get(t.vars().get(i))
-                        .multiply(BigInteger.valueOf(t.coefficients()[i])));
-            }
-            return Optional.of(value);
+    private Bounds boundsAtEntry(Template t) {
+        if (entryConstants.keySet().containsAll(t.vars())) {
+            var value = Optional.of(t.evaluate(entryConstants));
+            return new Bounds(value, value);
         }
         var x = t.apply(z, head);
-        return direction > 0 ? smt.minimum(initial, x)
-                : smt.minimum(initial, z.mkUnaryMinus(x)).map(BigInteger::negate);
+        return new Bounds(smt.minimum(initial, x),
+                smt.minimum(initial, z.mkUnaryMinus(x)).map(BigInteger::negate));
     }
 
-    /** Finite-grammar CEGIS. Samples reject candidates but never certify them.
-     * All transition checks in one round use the same snapshot of the domain. */
+    /**
+     * Each round has a fixed hypothesis (prior). The stronger conjunction
+     * known is used only for redundancy checks. A model refutes P precisely
+     * when the old state satisfies P and the successor does not.
+     */
     private final class Search {
         private final BoolExpr prior;
         private final List<State> paths;
-        private final List<Map<Var, BigInteger>> samples = new ArrayList<>();
+        private final List<Transition> samples = new ArrayList<>();
         private int counterexamples;
         private BoolExpr known;
 
@@ -154,55 +168,92 @@ final class Invariants {
             this.paths = paths;
         }
 
+        private Map<Var, BigInteger> point(Model model, State state) {
+            var values = new HashMap<Var, BigInteger>();
+            for (var v : vars) {
+                values.put(v, ((IntNum) model.eval(state.get(v), true)).getBigInteger());
+            }
+            return values;
+        }
+
+        // Samples are local to a round. A stronger prior may exclude their
+        // starting states, so they must not veto candidates in later rounds.
         private void sample(State path) {
             var model = smt.model();
-            var delta = new HashMap<Var, BigInteger>();
-            for (var v : vars) {
-                var change = z.mkSub(path.get(v), head.get(v));
-                delta.put(v, ((IntNum) model.eval(change, true)).getBigInteger());
-            }
-            samples.add(delta);
+            samples.add(new Transition(point(model, head), point(model, path)));
         }
 
         void run(List<Template> grammar) {
             for (var path : paths) {
                 if (smt.check(prior, path.guard()) == Status.SATISFIABLE) sample(path);
             }
-            for (var t : grammar) tryCandidate(t, 0);
-            // Prefer tight directions (zero change on some sample).
-            var ordered = new ArrayList<>(grammar);
-            ordered.sort(Comparator.comparing(t -> samples.stream().noneMatch(s -> t.sign(s) == 0)));
-            for (var t : ordered) {
-                tryCandidate(t, 1);
-                tryCandidate(t, -1);
+            // Verify an equality as one predicate, so each side can rely on the other.
+            for (var t : grammar) {
+                var bounds = entryBounds.computeIfAbsent(t, Invariants.this::boundsAtEntry);
+                if (bounds.lower.isPresent() && bounds.lower.equals(bounds.upper)) {
+                    tryEquality(t, bounds.lower.get());
+                }
+            }
+            for (var t : grammar) {
+                var bounds = entryBounds.get(t);
+                bounds.lower.ifPresent(n -> searchBounds(t, 1, n));
+                bounds.upper.ifPresent(n -> searchBounds(t, -1, n));
             }
         }
 
-        private void tryCandidate(Template t, int direction) {
+        private void tryEquality(Template t, BigInteger value) {
             for (var sample : samples) {
-                int sign = t.sign(sample);
-                if (direction == 0 ? sign != 0 : direction * sign < 0) return;
+                if (t.evaluate(sample.before).equals(value) && !t.evaluate(sample.after).equals(value)) return;
             }
-            var bound = endpoint(t, direction == 0 ? 1 : direction);
-            if (bound.isEmpty()) return;
-            if (direction == 0 && !bound.equals(endpoint(t, -1))) return;
-            var fact = new Fact(t, direction, bound.get());
+            verify(new Fact(t, 0, value));
+        }
+
+        private void searchBounds(Template t, int direction, BigInteger endpoint) {
+            // All candidates include every entry. Keep the exact endpoint even
+            // outside the enumeration window. Try the strongest remaining first.
+            var candidates = new TreeSet<BigInteger>();
+            candidates.add(endpoint);
+            for (int c = -CONSTANT_LIMIT; c <= CONSTANT_LIMIT; c++) {
+                var bound = BigInteger.valueOf(c);
+                boolean includesEntry = direction > 0 ? bound.compareTo(endpoint) <= 0
+                        : bound.compareTo(endpoint) >= 0;
+                if (includesEntry) candidates.add(bound);
+            }
+            int seen = 0;
+            while (!candidates.isEmpty()) {
+                // A single witnessed step can eliminate a whole interval of
+                // constants. Inductiveness itself need not be monotone in c.
+                while (seen < samples.size() && !candidates.isEmpty()) {
+                    var step = samples.get(seen++);
+                    var a = t.evaluate(step.before);
+                    var b = t.evaluate(step.after);
+                    if (direction > 0 && a.compareTo(b) > 0) {
+                        candidates.subSet(b, false, a, true).clear(); // b < c <= a
+                    } else if (direction < 0 && a.compareTo(b) < 0) {
+                        candidates.subSet(a, true, b, false).clear(); // a <= c < b
+                    }
+                }
+                if (candidates.isEmpty()) return;
+                var c = direction > 0 ? candidates.pollLast() : candidates.pollFirst();
+                if (verify(new Fact(t, direction, c))) return;
+            }
+        }
+
+        /** True when known now implies the candidate and every weaker bound. */
+        private boolean verify(Fact fact) {
             var condition = fact.condition(z, head);
-            if (smt.impossible(known, z.mkNot(condition))) return;
-            var old = t.apply(z, head);
+            if (smt.impossible(known, z.mkNot(condition))) return true;
             for (var path : paths) {
-                var next = t.apply(z, path);
-                var violates = direction == 0 ? z.mkNot(z.mkEq(next, old))
-                        : direction > 0 ? z.mkLt(next, old) : z.mkGt(next, old);
-                var status = smt.check(prior, path.guard(), violates);
+                var status = smt.check(prior, condition, path.guard(), z.mkNot(fact.condition(z, path)));
                 if (status == Status.SATISFIABLE) {
                     sample(path);
                     counterexamples++;
                 }
-                if (status != Status.UNSATISFIABLE) return;
+                if (status != Status.UNSATISFIABLE) return false;
             }
             facts.add(fact);
             known = z.mkAnd(known, condition);
+            return true;
         }
     }
 }

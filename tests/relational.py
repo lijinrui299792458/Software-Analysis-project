@@ -38,6 +38,12 @@ with tempfile.TemporaryDirectory(prefix="relational test ") as work:
     report = analyze("Negative")
     assert results(report) == ["PROVED", "UNKNOWN"], report
 
+    report = analyze("Retries", "--rounds", "1")
+    assert "retries <= 3" in report and results(report) == ["PROVED"], report
+    report = analyze("Window")
+    assert "sent >= ack" in report and "sent <= ack + 3" in report, report
+    assert results(report) == ["PROVED"], report
+
     source = Path(work) / "Cases.java"
     source.write_text("""
 class Cases {
@@ -59,6 +65,42 @@ class Cases {
         if (n <= 0) assert y == 0;
         else assert read() == read();
     }
+    static void reset() {
+        int x = 0, y = 0;
+        while (read() != 0) {
+            if (read() > 0) { x++; y++; }
+            else { x = 0; y = 0; }
+        }
+        assert x == y;
+    }
+    static void badQueue() {
+        int sent = 0, ack = 0;
+        while (read() != 0) {
+            if (read() > 0) sent++;
+            else if (ack <= sent) ack++;
+        }
+        assert ack <= sent;
+    }
+    static void offsets() {
+        int x = 0, y = 101;
+        while (read() != 0) { x++; y += 2; }
+        assert y == 2*x + 101;
+    }
+    static void endpoints(boolean flag) {
+        int x = flag ? 0 : -5;
+        while (read() != 0) {
+            if (x > -32) x--;
+        }
+        assert x >= -32;
+        assert x >= -31;
+    }
+    static void outside() {
+        int x = 0;
+        while (read() != 0) {
+            if (x < 33) x++;
+        }
+        assert x <= 33;
+    }
     static void nested(int n) {
         int x = 0, y = 0;
         while (x < n) { x++; while (y < x) y++; }
@@ -71,4 +113,18 @@ class Cases {
     report = analyze(source, "--method", "branches")
     assert results(report) == ["PROVED", "UNKNOWN", "UNKNOWN"], report
     assert "Nested loop" in analyze(source, "--method", "nested", success=False)
+    fixed = analyze("Window", "--domain", "octagon")
+    assert "sent >= ack" in fixed and "round 1" not in fixed, fixed
+    assert results(fixed) == ["UNKNOWN"], fixed
+    assert results(analyze("Window", "--domain", "interval")) == ["UNKNOWN"]
+    assert results(analyze("Window", "--domain", "unit")) == ["PROVED"]
+    for method in ("reset", "offsets"):
+        report = analyze(source, "--method", method)
+        assert results(report) == ["PROVED"], report
+    report = analyze(source, "--method", "endpoints")
+    assert "x >= -32" in report and results(report) == ["PROVED", "UNKNOWN"], report
+    for method in ("badQueue", "outside"):
+        report = analyze(source, "--method", method)
+        assert results(report) == ["UNKNOWN"], report
+    assert "fixed domains" in analyze("Count", "--domain", "interval", "--rounds", "2", success=False)
     print("Relational tests passed")
