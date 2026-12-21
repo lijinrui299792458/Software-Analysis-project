@@ -1,37 +1,44 @@
-"""Exercise the public CLI from outside the project, without a grading harness."""
+"""Check the relational CLI, Java compilation and Z3 from outside the project."""
 from pathlib import Path
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DEMO = ROOT / "examples/demo/Branches.java"
 
 
-def analyze(*args):
-    return subprocess.run([ROOT / "analyze", *args], cwd=work, check=True,
-                          stdout=subprocess.PIPE, text=True).stdout
+def analyze(*args, success=True):
+    run = subprocess.run([ROOT / "analyze", "relational", *args], cwd=work,
+                         capture_output=True, text=True)
+    assert (run.returncode == 0) == success, (run.stdout, run.stderr)
+    return run.stdout if success else run.stderr
 
 
 with tempfile.TemporaryDirectory(prefix="analysis test ") as work:
     sources = Path(work) / "demo project"
     sources.mkdir()
-    (sources / DEMO.name).write_text(DEMO.read_text().replace("box.value = -1;", "box.value = Helper.value();"))
-    (sources / "Helper.java").write_text("package demo; class Helper { static int value() { return -1; } }")
-    report = analyze("static", sources, "--entry", "demo.Branches")
-    assert "alloc #1" in report and "points-to [1]" in report, report
-    assert "value  sign -" in report, report
+    entry = sources / "Counter.java"
+    entry.write_text("""
+package demo;
+import static benchmark.internal.Benchmark.assume;
 
-    result = Path(work) / "out" / "witness.txt"
-    assert not analyze("symbolic", DEMO, "--method", "choose", "--line", "21", "-o", result)
-    assert "L21: (42)" in result.read_text(), result.read_text()
-
-    report = analyze("static", ROOT / "examples/a5/BranchPointer.java")
-    assert "5: 1 2 3\n6: -0" in report, report
-
-    report = analyze("symbolic", ROOT / "examples/b2/ArrayIndex.java")
-    assert "reach #1: ([-3, 1, 2, 2] 3)" in report, report
-    assert "reach #2: no witness within bounds" in report, report
-    failure = subprocess.run([ROOT / "analyze", "static", sources / DEMO.name, "-o", sources / DEMO.name],
-                             cwd=work, capture_output=True, text=True)
-    assert failure.returncode != 0 and "overwrite" in failure.stderr, failure
-    print("CLI smoke tests passed")
+class Counter {
+    static void count() {
+        int n = Input.read();
+        assume(n >= 0);
+        int x = 0;
+        while (x < n) x++;
+        assert x == n;
+        assert x > 0;
+    }
+}
+""", encoding="utf-8")
+    (sources / "Input.java").write_text("package demo; class Input { static native int read(); }")
+    result = Path(work) / "out" / "report.txt"
+    assert not analyze(sources, "--entry", "demo.Counter", "--method", "count", "-o", result)
+    report = result.read_text(encoding="utf-8")
+    assert "demo.Counter" in report, report
+    assert [line.split()[-1] for line in report.splitlines()
+            if line.startswith("Assert ")] == ["PROVED", "UNKNOWN"], report
+    assert "overwrite" in analyze(entry, "-o", entry, success=False)
+    assert "--entry" in analyze(sources, success=False)
+    print("Relational CLI and Z3 smoke tests passed")

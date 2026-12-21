@@ -39,7 +39,7 @@ public final class RelationalAnalysis extends ProgramAnalysis<Void> {
         var report = new ArrayList<String>();
         report.add("Entry: " + entry.getSignature());
         report.add("Semantics: mathematical integers, fresh call results, assertions enabled");
-        // Load the dependency of libz3java from the same directory as JavaSMT.
+        // Load libz3 before the Java bindings load libz3java.
         System.loadLibrary("z3");
         try (var context = new Context()) {
             new SymbolicPaths(ir, new Smt(context), report).analyze(

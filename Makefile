@@ -2,11 +2,10 @@
 build:
 	cd Tai-e && ./gradlew fatJar
 
-smt-check:
-	cd Tai-e && ./gradlew smtCheck
-
-check: build
+smt-check: build
 	python3 tests/smoke.py
+
+check: smt-check
 	python3 tests/relational.py
 
 bench: build

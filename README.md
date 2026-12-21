@@ -1,12 +1,8 @@
 # sa-proj
 
-`sa-proj` 用 Tai-e 分析 Java 程序。核心模式 **`relational` 先尝试用断言本身证明循环性质，证明失败时再合成缺少的辅助不变量**。符号执行保留每条分支的条件和更新，供归纳检查使用。嵌套循环和多入口循环共用[逐模板区间传播](#多个切分点如何传播模板区间)。
+`sa-proj` 基于 Tai-e 和 Z3，分析 Java 方法中的循环不变量，验证循环执行任意次后断言是否成立。分析报告列出推导出的关系、各轮精化结果和每条断言的结论。
 
-| 想回答的问题 | 模式 | 输出 |
-| --- | --- | --- |
-| 循环执行任意多次后，断言是否仍然成立？ | [relational](#快速开始) | 循环不变量、每轮精化结果、断言结论 |
-| 哪组输入能执行到指定源码行？ | [symbolic](#symbolic) | 有界搜索找到的一组输入 |
-| 整数可能为正、负还是零？引用可能指向哪些对象？ | [static](#static) | 符号集合、可能的分配点 |
+默认策略先尝试用断言本身证明循环性质，证明失败时再合成缺少的辅助不变量。符号执行保留每条分支的条件和更新，供归纳检查使用。嵌套循环和多入口循环共用[逐模板区间传播](#多个切分点如何传播模板区间)。
 
 [为什么需要符号执行和合成](#为什么需要符号执行和合成) · [算法流程](#算法流程) · [如何解读报告](#如何解读报告) · [示例与对照实验](#示例与对照实验) · [能力边界](#能力边界) · [基准测试](#基准测试) · [分析自己的代码](#分析自己的代码) · [实现与测试](#实现与测试)
 
@@ -508,8 +504,8 @@ A(X) ∧ P(X) ∧ 路径条件(X) ∧ ¬P(X')
 ```
 
 - 单文件模式根据编译结果和文件名推断类名。若入口类名与文件名不一致，请用 `--entry` 指定完整类名。目录模式递归编译其中的 Java 文件，必须指定 `--entry`。
-- 编译时可使用 JDK 标准库、同批源码和[标记库](support/benchmark/)。工具不自动解析目标项目的 Maven 或 Gradle 依赖。
-- 三种模式都在临时目录中编译和分析字节码，不运行目标程序。默认报告写到标准输出，`-o` 指定文件，`-v` 将 Tai-e 日志写到标准错误。参数、编译或分析失败时退出码非零。
+- 编译时可使用 JDK 标准库、同批源码和[`Benchmark.assume`](support/benchmark/internal/Benchmark.java)。工具不自动解析目标项目的 Maven 或 Gradle 依赖。
+- 工具在临时目录中编译和分析字节码，不运行目标程序。默认报告写到标准输出，`-o` 指定文件，`-v` 将 Tai-e 日志写到标准错误。参数、编译或分析失败时退出码非零。
 
 ### relational 的输入要求
 
@@ -520,54 +516,6 @@ A(X) ∧ P(X) ∧ 路径条件(X) ∧ ¬P(X')
 | 控制流 | 分支、`switch`、跳转和任意环。见[多点归纳](#多个切分点如何传播模板区间)和[异常与区间回退](#区间传播和回退) |
 | 静态调用 | 正常返回时保留调用者局部变量，整数和布尔返回值按任意值处理。其他返回类型触发区间回退。需要约束输入时可参考 [Inputs.java](examples/relational/Inputs.java) 中的 `Benchmark.assume` |
 | 堆与对象 | 不追踪堆。一般字段和数组读取、实例调用等触发区间回退，无法建模的赋值会清除目标变量的旧边界 |
-
-## 其他分析模式
-
-### static
-
-```bash
-./analyze static examples/demo/Branches.java
-```
-
-[CombinedAnalysis](Tai-e/src/main/java/pku/CombinedAnalysis.java) 先为对象和数组的分配点编号，再交替运行指针分析和整数符号分析。指针信息决定字段读写可能涉及的对象，符号信息帮助筛选可达语句和数组下标范围。两者及相关的堆信息稳定后，合并各调用上下文的结果。
-
-入口为 `public static void main(String[] args)`。报告按方法列出局部变量的定义及返回值。比如 `L12 [6] value  sign -` 表示源码第 12 行、方法内第 6 号 IR 语句定义的 `value` 为负数。
-
-| 输出 | 含义 |
-| --- | --- |
-| `sign +`、`sign -`、`sign 0` | 正、负、零，多个符号表示可能值的并集 |
-| `sign unknown` | 没有可报告的符号信息 |
-| `alloc #1` | 对象或数组的分配点，未手动指定时自动编号 |
-| `points-to [1, 2]` | 该引用可能指向分配点 1 或 2，合并了不同调用上下文 |
-| `points-to []` | 没有收集到已建模的分配点，不能据此断言引用为 null |
-
-符号分析跟踪语句位置，指针集合按变量汇总。同一变量在多处赋值时，其指针集合可能相同。编译器和 Tai-e 会折叠常量、消除部分局部变量或引入 `%v` 临时变量。分析主要覆盖整数运算、分支、循环、方法调用、字段和数组。库方法内部、动态调用、异常和并发等行为没有完整建模。
-
-### symbolic
-
-```bash
-./analyze symbolic examples/demo/Branches.java --method choose --line 21
-```
-
-[SymbolicExecution](Tai-e/src/main/java/pku/SymbolicExecution.java) 深度优先探索路径，用 SMT 排除不可行分支，并从满足路径条件的模型中提取输入。在 [Branches.java](examples/demo/Branches.java#L21) 中，只有 `x == 42` 时才能到达第 21 行，因此报告包含 `L21: (42)`。省略 `--line 21` 可分别为两个返回位置求解。
-
-入口为无重载的静态方法，参数支持 `int` 和 `int[]`。`--method` 省略时使用类的简单名称。输出括号内按形参顺序列出一组输入。
-
-1. 指定 `--line N` 时，目标是入口方法内映射到该源码行的任意 IR 语句。请选择可执行的行。
-2. 未指定行号时，优先查找入口及其调用的静态方法中的 `Benchmark.reach(id)`。
-3. 如果未发现标记，则为入口方法的各个返回位置求解。
-
-默认要求路径命中目标且入口正常返回。加上 `--on-reach` 后只要求路径到达目标。支持整数加减乘、取负、条件跳转、循环、静态调用和一维整数数组。计算使用数学整数，不模拟 Java 整数溢出。整数输入和输入数组元素范围为 [-10000, 10000]，输入数组长度为 0 至 20，调用深度上限为 4，每个栈帧中每条语句最多访问 65 次。`no witness within bounds` 表示在这些限制内没有找到输入，不能证明目标不可达。
-
-### 沿用原有标记
-
-```bash
-./analyze static examples/a5/BranchPointer.java
-./analyze symbolic examples/b1/DeepCall.java --on-reach
-./analyze symbolic examples/b2/ArrayIndex.java
-```
-
-使用 `import benchmark.internal.Benchmark;` 即可添加查询。编号使用整数常量。`Benchmark.alloc(id)` 为本方法中紧随其后的分配指定唯一正编号。`Benchmark.testSign(id, x)` 和 `Benchmark.test(id, ref)` 的结果按查询编号列在报告的 `Queries` 部分，请为查询分配互不重复的编号。
 
 ## 实现与测试
 
@@ -583,6 +531,6 @@ A(X) ∧ P(X) ∧ 路径条件(X) ∧ ¬P(X')
 | 模板枚举、系数约束、关系显示 | [Template](Tai-e/src/main/java/pku/relational/Template.java) |
 | Z3 查询、求最小值和超时设置 | [Smt](Tai-e/src/main/java/pku/relational/Smt.java) |
 
-修改分析器后运行 `make build`。`make check` 会重新构建并执行 [CLI 冒烟测试](tests/smoke.py)和[关系分析回归测试](tests/relational.py)。已有构建时，可用 `python3 tests/relational.py` 单独检查关系分析示例、常数搜索边界、错误守卫、嵌套循环、[双入口 IR](tests/Irreducible.java)、异常处理、路径超限等情况。`make smt-check` 可单独验证 Z3。
+修改分析器后运行 `make build`。`make check` 会重新构建并执行 [CLI 冒烟测试](tests/smoke.py)和[关系分析回归测试](tests/relational.py)。已有构建时，可用 `python3 tests/relational.py` 单独检查关系分析示例、常数搜索边界、错误守卫、嵌套循环、[双入口 IR](tests/Irreducible.java)、异常处理、路径超限等情况。`make smt-check` 会构建项目并用多文件示例检查命令行、输入约束、Z3 求解和报告输出。
 
-[关系分析实验说明](docs/relational.md) 汇总了复现命令。[docs](docs/) 中的课程文档记录原始算法要求和示例，运行方式以本页为准。Tai-e 的说明和许可见 [Tai-e/README.md](Tai-e/README.md)。
+[关系分析实验说明](docs/relational.md) 汇总了复现命令。Tai-e 的说明和许可见 [Tai-e/README.md](Tai-e/README.md)。

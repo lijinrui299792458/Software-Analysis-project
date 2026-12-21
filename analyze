@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the requested Java sources and run one PKU analysis in isolation."""
+"""Compile Java sources and check assertions with the relational analyzer."""
 
 import argparse
 import subprocess
@@ -12,23 +12,18 @@ TAIE = ROOT / "Tai-e"
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Analyze Java source with Tai-e and the PKU solvers.")
-    parser.add_argument("mode", choices=["static", "symbolic", "relational"],
-                        help="signs and points-to sets, symbolic execution, or loop invariants")
+    parser = argparse.ArgumentParser(description="Infer loop invariants and check Java assertions with Tai-e and Z3.")
+    parser.add_argument("mode", choices=["relational"], help="check assertions in a static method")
     parser.add_argument("source", type=Path, help="a .java file or a source directory")
     parser.add_argument("--entry", help="fully qualified class name (required for directories)")
     parser.add_argument("-o", "--output", type=Path, help="write the report to a file instead of stdout")
     parser.add_argument("-v", "--verbose", action="store_true", help="show Tai-e logs on stderr")
-    group = parser.add_argument_group("symbolic and relational analysis")
-    group.add_argument("--method", help="static entry method (default: simple class name)")
+    parser.add_argument("--method", help="static entry method (default: simple class name)")
     parser.add_argument("--domain", choices=["interval", "octagon", "unit", "synth", "assert", "guided"],
-                        help="relational: guided (default), assert only, fixed interval/octagon, or unit/synth enumeration")
+                        default="guided", help="invariant inference strategy (default: guided)")
     parser.add_argument("--forget-guards", action="store_true",
-                        help="relational ablation: overapproximate back edges by dropping their guards")
-    parser.add_argument("--rounds", type=int, help="relational refinement rounds (default 3, 0 for intervals)")
-    group = parser.add_argument_group("symbolic execution")
-    group.add_argument("--line", type=int, help="target a source line in the entry method")
-    group.add_argument("--on-reach", action="store_true", help="accept a hit without requiring a normal return")
+                        help="drop back-edge guards during induction for comparison")
+    parser.add_argument("--rounds", type=int, help="refinement rounds (default 3, 0 for intervals)")
     args = parser.parse_args()
     source = args.source.resolve()
     if source.is_dir():
@@ -43,24 +38,14 @@ def main():
         parser.error(f"expected a Java source file or directory: {source}")
     if args.output and args.output.resolve() in sources:
         parser.error("output would overwrite an input source")
-    if args.mode == "static" and args.method:
-        parser.error("--method requires symbolic or relational mode")
-    if args.mode != "symbolic" and (args.line is not None or args.on_reach):
-        parser.error("--line and --on-reach require symbolic mode")
-    if args.forget_guards and args.mode != "relational":
-        parser.error("--forget-guards requires relational mode")
-    if args.domain and args.mode != "relational":
-        parser.error("--domain requires relational mode")
     if args.domain in ("interval", "octagon") and args.rounds:
         parser.error("fixed domains do not use synthesis rounds")
     if args.domain == "assert" and args.rounds is not None:
         parser.error("--domain assert does not use synthesis rounds")
-    if args.rounds is not None and (args.mode != "relational" or not 0 <= args.rounds <= 20):
-        parser.error("--rounds requires relational mode and a value from 0 to 20")
+    if args.rounds is not None and not 0 <= args.rounds <= 20:
+        parser.error("--rounds requires a value from 0 to 20")
     if args.method is not None and not args.method.replace("$", "_").isidentifier():
         parser.error("expected a method name")
-    if args.line is not None and args.line < 1:
-        parser.error("--line must be positive")
 
     jars = list((TAIE / "build").glob("tai-e-all-*.jar"))
     if len(jars) != 1:
@@ -80,21 +65,13 @@ def main():
         if entry not in names:
             parser.error(f"entry class not found: {entry}")
 
+        method = args.method or entry.split(".")[-1]
+        rounds = 3 if args.rounds is None else args.rounds
+        analysis = (f"pku-rel=method:'{method}';rounds:{rounds};domain:'{args.domain}';"
+                    f"forget-guards:{str(args.forget_guards).lower()}")
         command = ["java", f"-Djava.library.path={TAIE / 'build/smt-native'}",
-                   "-jar", jars[0], "-acp", classes, "--output", "report.txt"]
-        if args.mode == "static":
-            command += ["-m", entry, "-a", "pku-static"]
-        else:
-            method = args.method or entry.split(".")[-1]
-            if args.mode == "relational":
-                rounds = 3 if args.rounds is None else args.rounds
-                domain = args.domain or "guided"
-                analysis = (f"pku-rel=method:'{method}';rounds:{rounds};domain:'{domain}';"
-                            f"forget-guards:{str(args.forget_guards).lower()}")
-            else:
-                analysis = (f"pku-se=method:'{method}';line:{args.line or 0};"
-                            f"require-return:{str(not args.on_reach).lower()}")
-            command += ["--input-classes", entry, "-a", analysis]
+                   "-jar", jars[0], "-acp", classes, "--output", "report.txt",
+                   "--input-classes", entry, "-a", analysis]
         with (work / "log").open("w+") as log:
             result = subprocess.run(command, cwd=work, stdout=log, stderr=subprocess.STDOUT)
             if args.verbose or result.returncode:

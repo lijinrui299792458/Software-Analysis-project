@@ -15,18 +15,17 @@ val smtOs = System.getProperty("os.name").lowercase()
 val smtArch = when (System.getProperty("os.arch").lowercase()) {
     "amd64", "x86_64" -> "x64"
     "aarch64", "arm64" -> "arm64"
-    else -> error("JavaSMT requires x64 or arm64")
+    else -> error("Z3 requires x64 or arm64")
 }
 val smtExtension = when {
     smtOs.contains("windows") -> "dll"
     smtOs.contains("mac") -> "dylib"
     smtOs.contains("linux") -> "so"
-    else -> error("Unsupported JavaSMT platform: $smtOs")
+    else -> error("Unsupported Z3 platform: $smtOs")
 }
 val smtNativeDir = layout.buildDirectory.dir("smt-native")
 
 dependencies {
-    implementation("org.sosy-lab:java-smt:6.0.0")
     implementation("org.sosy-lab:javasmt-solver-z3:$z3Version")
     for (lib in listOf("libz3", "libz3java")) {
         add(smtNative.name, "org.sosy-lab:javasmt-solver-z3:$z3Version:$lib-$smtArch@$smtExtension")
@@ -165,13 +164,6 @@ tasks.register<Sync>("prepareSmt") {
     from(smtNative)
     into(smtNativeDir)
     rename("javasmt-solver-z3-.*-(libz3(?:java)?)-$smtArch\\.(.*)", "$1.$2")
-}
-
-tasks.register<JavaExec>("smtCheck") {
-    dependsOn("classes", "prepareSmt")
-    classpath = sourceSets.main.get().runtimeClasspath
-    mainClass.set("pku.SmtExample")
-    systemProperty("java.library.path", smtNativeDir.get().asFile.absolutePath)
 }
 
 tasks.processResources {

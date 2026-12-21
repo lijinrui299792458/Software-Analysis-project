@@ -169,18 +169,6 @@
   analysisClass: pascal.taie.analysis.bugfinder.DroppedException
   id: dropped-exception
 
-- description: PKU combined sign and points-to analysis
-  analysisClass: pku.CourseAnalysis
-  id: pku-static
-
-- description: PKU bounded symbolic execution
-  analysisClass: pku.SymbolicExecution
-  id: pku-se
-  options:
-    method: ""
-    line: 0
-    require-return: true
-
 - description: Adaptive relational loop invariants
   analysisClass: pku.relational.RelationalAnalysis
   id: pku-rel
