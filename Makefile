@@ -1,4 +1,4 @@
-.PHONY: build smt-check check bench clean
+.PHONY: build smt-check check bench bench-control clean
 build:
 	cd Tai-e && ./gradlew fatJar
 
@@ -10,6 +10,10 @@ check: smt-check
 
 bench: build
 	python3 benchmarks/run.py
+
+bench-control: build
+	python3 benchmarks/control/check_witnesses.py
+	bash benchmarks/control/run.sh 1 3
 
 clean:
 	cd Tai-e && ./gradlew clean

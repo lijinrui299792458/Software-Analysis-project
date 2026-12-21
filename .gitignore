@@ -7,4 +7,5 @@ __pycache__/
 .vscode/
 .idea/
 
-/benchmarks/
+# Legacy measurements from the six-mode prototype
+/benchmarks/reference/
