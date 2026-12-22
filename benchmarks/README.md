@@ -1,6 +1,6 @@
 # 循环不变量对照实验
 
-[项目报告](../report.md#基准测试) 解释各组结果。[实验指南](../docs/relational.md) 介绍如何阅读单个方法的证明过程。
+项目报告分别讨论[基础实验](../report.md#基础实验)和[复杂控制流实验](../report.md#复杂控制流实验)。[实验指南](../docs/relational.md) 介绍如何阅读单个方法的证明过程。
 
 | 实验 | 输入 | 逐例实测结果 | 报告采用的测量方式 |
 | --- | --- | --- | --- |
@@ -65,6 +65,6 @@ python3 benchmarks/control/summarize.py output/control --repeat 3
 
 ## 历史版本对照
 
-[局部搜索实验](../report.md#局部搜索能省下多少时间) 比较 `b83ab65` 和 `5f61db0`。实测时将旧版分析代码放入不同包名，两个版本共享同一份 IR。这里保留当时的[逐例汇总](results/search.md)和压力输入。`make bench`、`make bench-control` 只测当前实现。直接运行 `Stress.java` 中的方法可以检查当前版本的结论，历史计时需使用当时的两个版本。
+[局部搜索实验](../report.md#局部搜索优化前后的耗时与查询次数) 比较 `b83ab65` 和 `5f61db0`。实测时将旧版分析代码放入不同包名，两个版本共享同一份 IR。这里保留当时的[逐例汇总](results/search.md)和压力输入。`make bench`、`make bench-control` 只测当前实现。直接运行 `Stress.java` 中的方法可以检查当前版本的结论，历史计时需使用当时的两个版本。
 
 压力方法名末尾是循环变量数。`batch`、`ledger`、`linked` 分别考察增长下界、收支等式与同步计数器。`hidden12` 通过快照间接依赖上一轮的值。`badFirst12` 的第一批只要增加 2 字节就会错误清零。
